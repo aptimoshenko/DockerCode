@@ -1,0 +1,468 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dockercode — launcher for the OpenCode full-stack dev container.
+# Usage: dockercode [start|shell|install|status|logs|stop|clean] [args...] [--safe]
+
+script_source=${BASH_SOURCE[0]}
+while [[ -L "$script_source" ]]; do
+  script_source=$(readlink -f -- "$script_source")
+done
+script_dir=$(cd -- "$(dirname -- "$script_source")" && pwd -P)
+
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+template_dir=${OPENCODE_DOCKER_TEMPLATE_DIR:-$config_home/dockercode/templates}
+if [[ ! -d "$template_dir" && -d "$config_home/oc-docker/templates" ]]; then
+  template_dir=$config_home/oc-docker/templates
+fi
+
+image=${DOCKERCODE_IMAGE:-${OPENCODE_DOCKER_IMAGE:-opencode-dev:2.0.0}}
+safe_image=${DOCKERCODE_SAFE_IMAGE:-${OPENCODE_DOCKER_SAFE_IMAGE:-opencode-safe-agent-dev:2.0.0}}
+safe_config_file=${DOCKERCODE_SAFE_CONFIG:-$template_dir/opencode/safe-opencode.json}
+lemonade_socket=${LEMONADE_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/dockercode-lemonade.sock}
+
+project=$(pwd -P)
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: dockercode [command] [options] [-- pass-through args]
+
+Commands:
+  start [args]        Build nothing; prepare project and run the agent (default)
+                        --safe   confidential mode: no network, local model only
+  shell               Open an interactive bash session in the running container
+  install <pkg...>    apt-get install packages inside the container (not in safe mode)
+  status              Show container state (docker ps format)
+  logs [-f]           Show agent logs (-f to follow)
+  stop                Stop the container
+  clean               Remove the container (stopped or running)
+
+Options:
+  --name NAME         Override the container name (default: dockercode-<project>-<hash8>)
+  --safe              Start in confidential safe mode (alias: safe / start --safe)
+  -h, --help          Show this help
+
+Environment:
+  DOCKERCODE_IMAGE            Dev image tag (default: opencode-dev:2.0.0)
+  DOCKERCODE_SAFE_IMAGE       Safe image tag (default: opencode-safe-agent-dev:2.0.0)
+  DOCKERCODE_NAME             Container name override
+  DOCKERCODE_NETWORK          bridge | desktop | host (normal mode only)
+  DOCKERCODE_SAFE_CPUS        CPU limit in safe mode (default: 4)
+  DOCKERCODE_SAFE_MEMORY      Memory limit in safe mode (default: 8g)
+  DOCKERCODE_SAFE_PIDS        PID limit in safe mode (default: 512)
+  DOCKERCODE_PASS_MOONSHOT    Set to 1 to pass MOONSHOT_API_KEY (normal mode)
+  LEMONADE_BASE_URL           Model server URL (normal mode)
+  LEMONADE_MODEL_ID           Model id (default: Qwen3.8-Flash-Next-GGUF)
+  LEMONADE_SOCKET             Host unix socket for safe-mode relay
+  OPENCODE_DOCKER_*           Legacy aliases of the above are honoured
+
+Examples:
+  cd ~/projects/my-app && dockercode
+  dockercode --safe
+  dockercode shell
+  dockercode install htop python3-pip
+  dockercode stop && dockercode clean
+EOF
+}
+
+exists() { [[ -e "$1" || -L "$1" ]]; }
+
+require_file() {
+  if [[ ! -f "$1" || ! -r "$1" ]]; then
+    printf 'Required file is missing or unreadable: %s\n' "$1" >&2
+    return 1
+  fi
+}
+
+# ---- project naming -------------------------------------------------------
+
+sanitize_name() {
+  local raw=$1 cleaned
+  cleaned=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[-_.]+//; s/[-_.]+$//')
+  cleaned=${cleaned:0:40}
+  cleaned=${cleaned%%[-_.]}
+  printf '%s' "$cleaned"
+}
+
+project_hash() {
+  printf '%s' "$project" | sha256sum | cut -c1-8
+}
+
+container_base() { basename -- "$project"; }
+
+auto_name() {
+  local base hash name
+  base=$(sanitize_name "$(container_base)")
+  hash=$(project_hash)
+  if [[ -z "$base" ]]; then base=project; fi
+  name=dockercode-$base-$hash
+  # a container created by the legacy launcher may already own this project
+  if ! container_exists "$name" && container_exists "opencode-project"; then
+    if [[ "$(get_saved_mode opencode-project 2>/dev/null || true)" != safe ]] \
+       && docker inspect -f '{{json .Mounts}}' opencode-project 2>/dev/null \
+          | grep -qF -- "\"$project\""; then
+      name=opencode-project
+    fi
+  fi
+  printf '%s' "$name"
+}
+
+# ---- state helpers --------------------------------------------------------
+
+state_dir_for() {
+  local key
+  key=$(printf '%s' "$project" | sha256sum)
+  printf '%s' "${XDG_DATA_HOME:-$HOME/.local/share}/dockercode/projects/${key%% *}"
+}
+
+get_saved_mode() {
+  local cname=$1 marker
+  if ! marker=$(docker inspect -f \
+    '{{index .Config.Labels "com.dockercode.mode"}}' "$cname" 2>/dev/null); then
+    return 1
+  fi
+  case $marker in
+    safe|normal) printf '%s' "$marker" ;;
+    *) printf 'normal' ;;
+  esac
+}
+
+container_exists() { docker inspect -f '{{.State.Running}}' "$1" >/dev/null 2>&1; }
+container_running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" == true ]]; }
+
+resolve_container() {
+  # Sets global CNAME and CMODE. With quiet=1 (start path) it never exits:
+  # the caller is about to create the container anyway.
+  local quiet=${1:-0}
+  if [[ -n "${DOCKERCODE_NAME:-${OPENCODE_DOCKER_NAME:-}}" ]]; then
+    CNAME=${DOCKERCODE_NAME:-$OPENCODE_DOCKER_NAME}
+  else
+    CNAME=$(auto_name)
+  fi
+  if ! container_exists "$CNAME"; then
+    # fall back to any container rooted at this project (label or legacy name)
+    local found
+    found=$(docker ps -a --filter label=com.dockercode.project="$project" \
+      --format '{{.Names}}' | head -n1)
+    if [[ -n "$found" ]]; then
+      CNAME=$found
+    elif [[ $quiet == 1 ]]; then
+      return 1
+    else
+      printf 'No container found for project %s. Run: dockercode start\n' "$project" >&2
+      exit 1
+    fi
+  fi
+  CMODE=$(get_saved_mode "$CNAME" || echo normal)
+}
+
+# ---- project templating ---------------------------------------------------
+
+copy_project_file() (
+  local name=$1 mode=$2 target="$project/$1" temporary
+  if exists "$target"; then
+    return
+  fi
+  local source=${3:-$template_dir/$name}
+  require_file "$source"
+  temporary=$(mktemp "$project/.dockercode.XXXXXX")
+  trap 'rm -f -- "$temporary"' EXIT
+  install -m "$mode" -- "$source" "$temporary"
+  if ln -T -- "$temporary" "$target" 2>/dev/null; then
+    printf 'Created %s\n' "$target" >&2
+  elif ! exists "$target"; then
+    printf 'Could not create %s\n' "$target" >&2
+    return 1
+  fi
+)
+
+update_gitignore() (
+  local source="$template_dir/git/.gitignore"
+  local target="$project/.gitignore" checksum marker
+
+  require_file "$source"
+
+  if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
+    printf 'Gitignore must be a regular file: %s\n' "$target" >&2
+    return 1
+  fi
+
+  checksum=$(sha256sum -- "$source")
+  marker="# dockercode template ${checksum%% *}"
+
+  (
+    flock 9
+
+    if ! grep -Fxq -- "$marker" "$target"; then
+      printf '\n%s\n' "$marker" >&9
+      cat -- "$source" >&9
+      printf '\n' >&9
+    fi
+  ) 9>> "$target"
+)
+
+init_project() {
+  local path has_config=false
+  copy_project_file Dockerfile 644 "$template_dir/docker/Dockerfile"
+  copy_project_file .dockerignore 644 "$template_dir/docker/.dockerignore"
+  update_gitignore
+  for path in opencode.json opencode.jsonc .opencode/opencode.json .opencode/opencode.jsonc; do
+    if exists "$project/$path"; then
+      has_config=true
+      break
+    fi
+  done
+  if [[ "$has_config" == false ]]; then
+    copy_project_file opencode.jsonc 600 "$template_dir/opencode/opencode.jsonc"
+  fi
+  if [[ -d "$template_dir/opencode/skills" ]]; then
+    if [[ -L "$project/.opencode" || -L "$project/.opencode/skills" ]]; then
+      printf "Skills destination must be a regular directory.\n" >&2
+      return 1
+    fi
+    mkdir -p -- "$project/.opencode/skills"
+    cp -R --no-clobber -- "$template_dir/opencode/skills/." "$project/.opencode/skills/"
+  fi
+}
+
+# ---- docker run argument builders -----------------------------------------
+
+add_bind() {
+  local source=${1//\"/\"\"}
+  args+=(--mount "type=bind,\"source=$source\",target=$2${3:+,$3}")
+}
+
+common_run_args() {
+  args=(
+    --name "$CNAME"
+    -i
+    --label "com.dockercode.project=$project"
+    --label "com.dockercode.mode=$MODE"
+  )
+  if [[ -t 0 && -t 1 ]]; then
+    args+=(-t)
+  fi
+}
+
+run_normal() {
+  MODE=normal
+  if [[ -z "${CNAME:-}" ]]; then
+    resolve_container 1 || true
+  fi
+  common_run_args
+
+  case ${DOCKERCODE_NETWORK:-${OPENCODE_DOCKER_NETWORK:-bridge}} in
+    bridge)
+      args+=(--add-host=host.docker.internal:host-gateway)
+      default_url=http://host.docker.internal:13305/v1
+      ;;
+    desktop)
+      default_url=http://host.docker.internal:13305/v1
+      ;;
+    host)
+      args+=(--network=host)
+      default_url=http://127.0.0.1:13305/v1
+      ;;
+    *)
+      printf 'DOCKERCODE_NETWORK must be bridge, desktop, or host.\n' >&2
+      exit 1
+      ;;
+  esac
+
+  local sd
+  sd=$(state_dir_for)
+  (umask 077; mkdir -p -- "$sd")
+  sd=$(cd -- "$sd" && pwd -P)
+
+  add_bind "$project" /workspace
+  add_bind "$sd" /home/node/.local/share/opencode
+  require_file "$template_dir/opencode/cli.json"
+  cli_file="$(cd -- "$template_dir/opencode" && pwd -P)/cli.json"
+  add_bind "$cli_file" /opt/opencode-defaults/cli.json readonly
+
+  if [[ -d "$template_dir/opencode/themes" ]]; then
+    themes_dir=$(cd -- "$template_dir/opencode/themes" && pwd -P)
+    add_bind "$themes_dir" /opt/opencode-defaults/themes readonly
+  fi
+
+  args+=(
+    --env "LEMONADE_BASE_URL=${LEMONADE_BASE_URL:-$default_url}"
+    --env "LEMONADE_MODEL_ID=${LEMONADE_MODEL_ID:-Qwen3.8-Flash-Next-GGUF}"
+  )
+  if [[ ${DOCKERCODE_PASS_MOONSHOT:-${OPENCODE_DOCKER_PASS_MOONSHOT:-0}} == 1 ]]; then
+    : "${MOONSHOT_API_KEY:?Export MOONSHOT_API_KEY before starting the container}"
+    args+=(--env MOONSHOT_API_KEY)
+  fi
+
+  docker run "${args[@]}" "$image" "$@"
+}
+
+run_safe() {
+  MODE=safe
+  if [[ -z "${CNAME:-}" ]]; then
+    resolve_container 1 || true
+  fi
+  common_run_args
+
+  local sd
+  sd=$(state_dir_for)
+  (umask 077; mkdir -p -- "$sd")
+  sd=$(cd -- "$sd" && pwd -P)
+
+  # Perimeter: no network stack at all; loopback stays available.
+  args+=(
+    --network none
+    --cap-drop=ALL
+    --security-opt=no-new-privileges
+    --user 1001:1001
+    --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777
+    --tmpfs /home/agent/.cache:rw,nosuid,nodev,size=256m,mode=700
+    --cpus "${DOCKERCODE_SAFE_CPUS:-4}"
+    --memory "${DOCKERCODE_SAFE_MEMORY:-8g}"
+    --pids-limit "${DOCKERCODE_SAFE_PIDS:-512}"
+  )
+
+  add_bind "$project" /workspace
+  add_bind "$sd" /home/agent/.local/share/opencode
+  require_file "$safe_config_file"
+  safe_cfg="$(cd -- "$(dirname -- "$safe_config_file")" && pwd -P)/$(basename -- "$safe_config_file")"
+  add_bind "$safe_cfg" /etc/opencode/opencode.json readonly
+
+  # Model access via host unix socket relay (see README). With --network none
+  # there is no route to the host, so the socket is the only channel.
+  if [[ -S "$lemonade_socket" ]]; then
+    add_bind "$lemonade_socket" /run/lemonade.sock
+  else
+    printf 'Warning: %s not found; the agent will have no model endpoint.\n' "$lemonade_socket" >&2
+    printf 'Start the relay first, e.g.:\n' >&2
+    printf '  socat UNIX-LISTEN:"%s",fork,reuseaddr,unlink-early,mode=600 TCP:127.0.0.1:13305 &\n' "$lemonade_socket" >&2
+  fi
+
+  args+=(--env "LEMONADE_MODEL_ID=${LEMONADE_MODEL_ID:-Qwen3.8-Flash-Next-GGUF}")
+
+  docker run "${args[@]}" "$safe_image" "$@"
+}
+
+# ---- subcommands ----------------------------------------------------------
+
+cmd_start() {
+  local passthrough=()
+  while (( $# )); do
+    case $1 in
+      --safe) SAFE=true; shift ;;
+      --name) CNAME_OVERRIDE=${2:?--name requires a value}; DOCKERCODE_NAME=$CNAME_OVERRIDE; shift 2 ;;
+      --) shift; passthrough=("$@"); break ;;
+      *) passthrough+=("$1"); shift ;;
+    esac
+  done
+  init_project
+  if [[ "$SAFE" == true ]]; then
+    run_safe "${passthrough[@]}"
+  else
+    run_normal "${passthrough[@]}"
+  fi
+}
+
+cmd_shell() {
+  resolve_container
+  local user_flag=(-u node)
+  if [[ "$CMODE" == safe ]]; then
+    user_flag=(-u 1001:1001)
+    printf 'Safe-mode shell: you are the unprivileged "agent" user (no sudo, no installs).\n' >&2
+  fi
+  if ! container_running "$CNAME"; then
+    printf 'Container %s is not running. Start it with: dockercode start%s\n' \
+      "$CNAME" "$([[ $CMODE == safe ]] && echo ' --safe')" >&2
+    exit 1
+  fi
+  exec docker exec "${user_flag[@]}" -it "$CNAME" bash
+}
+
+cmd_install() {
+  resolve_container
+  if (( $# == 0 )); then
+    printf 'Usage: dockercode install <package> [package...]\n' >&2
+    exit 2
+  fi
+  if [[ "$CMODE" == safe ]]; then
+    printf 'Installing packages is disabled in safe mode by design.\n' >&2
+    printf 'Add packages to the image build instead (Dockerfile.safe).\n' >&2
+    exit 1
+  fi
+  if ! container_running "$CNAME"; then
+    printf 'Container %s is not running. Start it first.\n' "$CNAME" >&2
+    exit 1
+  fi
+  docker exec -u root "$CNAME" apt-get update
+  docker exec -u root "$CNAME" apt-get install -y --no-install-recommends "$@"
+  printf 'Installed into %s (note: lost on container recreation; bake into the image to persist).\n' "$CNAME"
+}
+
+cmd_status() {
+  resolve_container
+  docker ps -a --filter "name=^${CNAME}$" \
+    --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Label "com.dockercode.mode"}}'
+}
+
+cmd_logs() {
+  resolve_container
+  if [[ ${1:-} == -f ]]; then
+    exec docker logs -f "$CNAME"
+  fi
+  docker logs "$CNAME"
+}
+
+cmd_stop() {
+  resolve_container
+  if container_running "$CNAME"; then
+    docker stop "$CNAME" >/dev/null
+    printf 'Stopped %s\n' "$CNAME"
+  else
+    printf '%s is already stopped\n' "$CNAME"
+  fi
+}
+
+cmd_clean() {
+  resolve_container
+  docker rm -f "$CNAME" >/dev/null
+  printf 'Removed container %s\n' "$CNAME"
+}
+
+# ---- main -----------------------------------------------------------------
+
+SAFE=${SAFE:-false}
+case ${1:-} in
+  -h|--help|help) usage; exit 0 ;;
+esac
+
+sub=${1:-start}
+shift || true
+if [[ "$sub" == --safe ]]; then
+  SAFE=true
+  sub=start
+elif [[ "$sub" == safe ]]; then
+  SAFE=true
+  sub=start
+fi
+
+case "$sub" in
+  start) cmd_start "$@" ;;
+  shell) cmd_shell "$@" ;;
+  install) cmd_install "$@" ;;
+  status) cmd_status "$@" ;;
+  logs) cmd_logs "$@" ;;
+  stop) cmd_stop "$@" ;;
+  clean) cmd_clean "$@" ;;
+  -*) usage; exit 2 ;;
+  *)
+    # legacy behaviour: treat unknown leading flags as pass-through args
+    if [[ "$sub" == -* ]]; then
+      cmd_start "$sub" "$@"
+    else
+      printf 'Unknown command: %s\n' "$sub" >&2
+      usage
+      exit 2
+    fi
+    ;;
+esac

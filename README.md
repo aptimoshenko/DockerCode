@@ -1,130 +1,295 @@
-# OpenCode в проекте
+# dockercode
 
-Заготовки находятся в ~/.config/oc-docker/templates/.
+**dockercode** — это лаунчер и Docker-окружение для [OpenCode](https://opencode.ai),
+разворачивающее full-stack среду разработки в контейнере. Проект монтируется внутрь
+контейнера, все файлы агента остаются у вас на хосте, а окружение (Node.js, Python,
+GCC/CMake/Ninja, Git) изолировано в образе.
 
-| Путь относительно templates/ | Куда попадает |
-| --- | --- |
-| docker/Dockerfile | Корень проекта, если файл отсутствует |
-| docker/.dockerignore | Корень проекта, если файл отсутствует |
-| git/.gitignore | Правила добавляются в .gitignore проекта |
-| opencode/opencode.jsonc | Корень проекта, если ещё нет проектного конфига |
-| opencode/cli.json | ~/.config/opencode/cli.json внутри контейнера |
-| opencode/skills/ | .opencode/skills/ проекта, со всеми вложенными файлами |
-| opencode/themes/ | ~/.config/opencode/themes/ внутри контейнера при каждом запуске |
+Два режима работы:
 
-Навыки копируются целиком, включая scripts, схемы, лицензии и node_modules.
-Существующие файлы навыков в проекте сохраняются. Новые добавляются.
-Тема выбирается через /themes или через theme.name в cli.json.
-Для muted-slate.json имя темы равно muted-slate.
+| | Обычный режим | **Safe-mode** (`--safe`) |
+| --- | --- | --- |
+| Назначение | Повседневная разработка | Конфиденциальные проекты, локальная модель |
+| Сеть | bridge / host, доступ к интернету | `--network none` — IP-стека нет вообще |
+| Модель | Lemonade на хосте + облачные ключи | Только локальная модель через unix-сокет |
+| Пользователь агента | `node` (uid = ваш uid) | непривилегированный `agent` (1001:1001), без sudo |
+| Установка пакетов агентом | через `dockercode install` | запрещена по дизайну |
+| Git внутри контейнера | есть | удалён из образа полностью |
+| Конфиг OpenCode | проектный `opencode.jsonc` | системный read-only конфиг перебивает проектный |
+| Лимиты ресурсов | без ограничений | CPU / RAM / PIDs ограничены |
 
-В архиве есть примеры конфигов и пустые папки skills и themes.
-Твои настройки, тема и навык docx будут взяты из уже подготовленной папки
-на Ubuntu. Приложенный вывод tree содержит только имена файлов.
+## Быстрая установка
 
-## Установка и обновление
-
-Выполни из распакованного каталога обычным пользователем, у которого
-работает Docker.
+Требуется Linux/macOS с рабочим Docker (пользователь должен быть в группе `docker`).
 
 ```bash
+git clone <repo> && cd <repo>
+
+# 1. Установить лаунчер и шаблоны
 ./install.sh
+export PATH="$HOME/.local/bin:$PATH"   # добавьте в .bashrc навсегда
+
+# 2. Собрать базовый образ dev-окружения
 docker build \
   --build-arg APP_UID="$(id -u)" \
   --build-arg APP_GID="$(id -g)" \
-  -t opencode-dev:1.0.0 .
-export PATH="$HOME/.local/bin:$PATH"
+  -t opencode-dev:2.0.0 .
+
+# 3. (Только для safe-mode) собрать безопасный образ
+docker build -t opencode-safe-agent-dev:2.0.0 \
+  --build-arg OPENCODE_BASE_IMAGE=opencode-dev:2.0.0 \
+  -f Dockerfile.safe .
 ```
 
-Установщик сохраняет существующие заготовки в новой структуре.
-Для отсутствующих конфигов он использует старые заготовки из корня
-templates, если они есть, или примеры из архива. Отсутствующую .dockerignore
-он добавляет автоматически. Обычный tree скрывает этот файл, для проверки
-используй tree -a.
-
-При переходе с предыдущего архива пересобери базовый образ.
-Основной Dockerfile архива создаёт opencode-dev:1.0.0 со всеми инструментами.
-templates/docker/Dockerfile наследует этот образ и служит для дополнительных
-зависимостей конкретного проекта.
-
-## Запуск
+## Быстрый старт
 
 ```bash
-cd ~/projects/my-project
-oc-docker
+cd ~/projects/my-app
+dockercode                # обычный режим: проект подготовлен, OpenCode запущен
 ```
 
-Команда добавляет отсутствующие файлы и запускает OpenCode.
-Проект подключён в контейнер как /workspace, поэтому созданные файлы
-остаются на Ubuntu. `oc-docker --init` выполняет только подготовку проекта.
-
-База содержит Node.js/npm, Python с venv, Git, curl, jq, ripgrep, unzip,
-GCC/G++, Make, CMake, Ninja и pkg-config. Для дополнительных системных пакетов
-отредактируй проектный Dockerfile и выполни:
+Готово. Отсоединиться от UI — `Ctrl+P`, затем `Ctrl+Q`. Вернуться:
 
 ```bash
-docker build -t opencode-my-project:2 .
-OPENCODE_DOCKER_IMAGE=opencode-my-project:2 oc-docker
+dockercode shell          # bash внутри контейнера (от пользователя node)
 ```
 
-Проектная .dockerignore исключает все файлы из контекста сборки. Если
-потребуется COPY, добавь разрешающие правила для нужных файлов.
-
-## Подключение модели
-
-Пример конфига использует Lemonade и переменные, которые передаёт скрипт.
-По умолчанию адрес равен http://host.docker.internal:13305/v1, модель
-Qwen3.8-Flash-Next-GGUF. Другие значения задаются через LEMONADE_BASE_URL и
-LEMONADE_MODEL_ID.
-
-Если на Docker Engine под Linux Lemonade слушает только 127.0.0.1, выполни:
+Конфиденциальный проект с локальной моделью:
 
 ```bash
-OPENCODE_DOCKER_NETWORK=host oc-docker
+# 1. Релей модели на хосте (в фоне или systemd-юнитом)
+socat UNIX-LISTEN:"${XDG_RUNTIME_DIR:-/tmp}/dockercode-lemonade.sock",fork,reuseaddr,unlink-early,mode=600 \
+      TCP:127.0.0.1:13305 &
+
+# 2. Запуск в safe-mode
+cd ~/projects/secret-app
+dockercode --safe
 ```
 
-Для Docker Desktop используй `OPENCODE_DOCKER_NETWORK=desktop oc-docker`.
-Настройки адреса действуют на конфиги со ссылкой {env:LEMONADE_BASE_URL}.
+## Подробное описание работы
 
-Для передачи ключа Moonshot экспортируй MOONSHOT_API_KEY и запусти
-`OPENCODE_DOCKER_PASS_MOONSHOT=1 oc-docker`. В проектном конфиге укажи
-{env:MOONSHOT_API_KEY} в settings.apiKey соответствующего провайдера.
+### Как устроен запуск
 
-Данные сессий сохраняются под ~/.local/share/opencode-docker/projects/
-отдельно для каждого абсолютного пути проекта. При заданном XDG_DATA_HOME
-используется этот каталог. Заготовки можно перенести через
-OPENCODE_DOCKER_TEMPLATE_DIR.
+При старте из директории проекта `dockercode`:
 
-## Git
+1. **Подготовка проекта**: если в корне отсутствуют `Dockerfile`,
+   `.dockerignore`, конфиг OpenCode — кладутся шаблоны из
+   `~/.config/dockercode/templates/`; правила из шаблона `.gitignore`
+   дописываются в проектный `.gitignore` (блок помечается sha256-маркером и
+   не дублируется при повторных запусках). Навыки (skills) копируются в
+   `.opencode/skills/` без перезаписи существующих.
+2. **Имя контейнера** генерируется автоматически:
+   `dockercode-<имя-папки>-<hash8>`, где hash — первые 8 символов sha256 от
+   абсолютного пути проекта. Два разных проекта никогда не конфликтуют именами,
+   а повторный запуск одного проекта попадает в тот же контейнер. Переопределение:
+   `--name NAME` или `DOCKERCODE_NAME`. Для совместимости: если над проектом уже
+   висит контейнер `opencode-project` со старым лаунчером `oc-docker`, он будет
+   подхвачен вместо создания нового.
+3. **Монтирования**: проект → `/workspace`; состояние сессий OpenCode →
+   отдельная папка `~/.local/share/dockercode/projects/<sha256 пути>` (изолировано
+   per-project); `cli.json` и темы из шаблонов → read-only в контейнер.
+4. **Модель**: адрес сервера передаётся через `LEMONADE_BASE_URL`
+   (по умолчанию `http://host.docker.internal:13305/v1`), id модели —
+   `LEMONADE_MODEL_ID`.
 
-Шаблон templates/git/.gitignore исключает локальные настройки OpenCode,
-навыки, темы и служебное окружение Docker. Dockerfile и .gitignore
-остаются доступными для коммита. Правило /docker/ исключает папку docker
-в корне проекта целиком.
+### Что происходит в safe-mode
 
-Правила добавляются в существующий .gitignore с сохранением его содержимого.
-Повторный запуск с тем же шаблоном не дублирует блок. При изменении шаблона
-новый блок добавится в конец файла. Чтобы отменить старое исключение,
-добавь в шаблон правило с ! или удали старое правило из проектного файла.
-Существующий пользовательский шаблон установщик сохраняет.
+Периметр безопасности строится на сети и правах, а не на запретах команд —
+внутри песочницы агент свободен и продуктивен:
 
-Gitignore влияет на ещё не отслеживаемые файлы. Уже добавленные в Git файлы
-останутся в индексе. Скрипт не изменяет индекс автоматически.
-[Документация Git](https://git-scm.com/docs/gitignore)
+- **`--network none`** — у контейнера нет IP-стека, обойти изоляцию через
+  DNS/прокси/маршруты невозможно. `host.docker.internal` недоступен.
+- **Модель через unix-сокет** — единственный канал к серверу модели. На хосте
+  крутится релей `socat UNIX-LISTEN → TCP:127.0.0.1:13305`, сокет монтируется в
+  контейнер как `/run/lemonade.sock`, а entrypoint поднимает внутри мост
+  `socket → 127.0.0.1:13305` (loopback при `--network none` работает).
+- **Права** — агент запускается от пользователя `agent` (uid/gid 1001, без
+  пароля, без sudo, не состоит в группе `node`). Он может читать и менять файлы
+  проекта (они принадлежат вашему uid), но не может ставить пакеты, править
+  системные файлы или конфигурацию образа. Ваш терминал через `dockercode shell`
+  в safe-mode — тоже `agent`.
+- **Системный конфиг поверх проектного** — `templates/opencode/safe-opencode.json`
+  монтируется read-only в `/etc/opencode/opencode.json`. Системный уровень конфига
+  OpenCode перебивает проектный: агент не сможет выдать себе веб-доступ,
+  отредактировав `opencode.jsonc` в репозитории. В конфиге отключены обновления,
+  шеринг, все облачные провайдеры, webfetch/websearch.
+- **Образ без git** — `Dockerfile.safe` purгает git целиком. История коммитов и
+  работа с репозиторием — только на хосте, руками разработчика. Следствие:
+  снапшоты/undo OpenCode в safe-mode не работают, откат изменений на вас.
+- **Лимиты ресурсов** — `--cpus`, `--memory`, `--pids-limit`, tmpfs на `/tmp` и
+  `~/.cache`, чтобы фоновая сборка confidential-проекта не мешала работе в других
+  репозиториях.
+- **Никаких API-ключей** — переменные окружения облачных провайдеров не
+  передаются вообще.
 
-## Возврат в контейнер
+> **Известная проверка (блокер из исследования):** убедитесь, что OpenCode не
+> тянет npm-пакеты провайдеров при первом запуске — с `--network none` это
+> невозможно. Если тянет — прогрейте кэш на этапе сборки образа
+> (`RUN npm i @opencode/ai ...` в `Dockerfile.safe`) или примонтируйте готовый.
 
-Контейнер сохраняется после остановки. Для каждого проекта задавай своё
-имя через OPENCODE_DOCKER_NAME, например
-OPENCODE_DOCKER_NAME=opencode-my-project oc-docker.
-По умолчанию используется имя opencode-project.
+## Команды: полный синтаксис
 
-Отсоединение от работающего OpenCode — Ctrl+P, затем Ctrl+Q.
-Возврат к работающему контейнеру — docker attach opencode-my-project.
-Запуск остановленного — docker start -ai opencode-my-project.
+Все команды определяют контейнер текущего проекта по имени/метке, поэтому их
+запускают из корня того же проекта. При нестандартном имени добавьте
+`--name NAME` или экспортируйте `DOCKERCODE_NAME`.
 
-Повторный oc-docker создаёт новый контейнер и выдаст ошибку при занятом
-имени. Обновление образа применяется к новым контейнерам.
+### `dockercode [start] [--safe] [--name NAME] [-- аргументы...]`
 
-Если ранее созданный проектный Dockerfile использует opencode-dev:2,
-при сборке дочернего образа передай
---build-arg OPENCODE_BASE_IMAGE=opencode-dev:1.0.0 или обнови его ARG.
+Подготовить проект и запустить контейнер с OpenCode. Без подкоманды `dockercode`
+эквивалентен `dockercode start`.
+
+```bash
+dockercode                          # обычный запуск из текущей папки проекта
+dockercode --safe                   # safe-mode (см. выше про релей socat)
+dockercode --name backend           # задать имя контейнера вручную
+dockercode start -- --port 8080     # всё после -- пробрасывается команде opencode
+```
+
+Аргументы, не распознанные как флаги лаунчера, передаются `opencode` внутри
+контейнера (совместимость со старым поведением `oc-docker args...`).
+
+### `dockercode shell`
+
+Интерактивный bash в **запущенном** контейнере — замена
+`docker exec -it <name> bash`. Режим определяется автоматически по метке
+контейнера:
+
+```bash
+dockercode shell
+# обычный режим  → вход от node, есть git, сеть, можно всё
+# safe-режим     → вход от agent (1001:1001), предупреждение об отсутствии sudo
+```
+
+Типичный сценарий: быстро доустановить зависимость и вернуться к агенту:
+
+```bash
+dockercode shell
+$ npm i -D vitest        # ставится в /workspace, сохранится в проекте
+$ exit
+```
+
+### `dockercode install <пакет> [пакет...]`
+
+Быстрая установка **системных** apt-пакетов в рабочий контейнер от root — без
+per-user sudo в образе:
+
+```bash
+dockercode install htop python3-pip cmake
+```
+
+Ограничения:
+- В safe-mode команда **запрещена** (выводит подсказку редактировать
+  `Dockerfile.safe` и пересобрать образ).
+- Установленное живёт до пересоздания контейнера. Для постоянства добавьте
+  пакет в проектный `Dockerfile` (`USER root → RUN apt-get install → USER node`)
+  и пересоберите дочерний образ.
+
+### `dockercode status`
+
+Состояние контейнера проекта: имя, статус, образ, режим (`normal`/`safe`):
+
+```bash
+dockercode status
+# NAMES                        STATUS         IMAGE                      MODE
+# dockercode-my-app-821d81fa   Up 5 minutes   opencode-dev:2.0.0         normal
+```
+
+### `dockercode logs [-f]`
+
+Вывод логов агента; `-f` — режим follow:
+
+```bash
+dockercode logs          # весь лог
+dockercode logs -f       # смотреть вживую
+```
+
+### `dockercode stop`
+
+Остановить контейнер, сохранив его (можно вернуть позже). Если вы отсоединились
+от UI (`Ctrl+P Ctrl+Q`), вернуться к сессии можно и без остановки:
+`docker attach dockercode-<proj>-<hash>`.
+
+```bash
+dockercode stop
+```
+
+### `dockercode clean`
+
+Удалить контейнер (даже запущенный, аналог `docker rm -f`). Состояние сессий в
+`~/.local/share/dockercode/projects/` сохраняется; файлы проекта — тем более.
+
+```bash
+dockercode stop && dockercode clean   # полный цикл перед пересозданием
+```
+
+## Переменные окружения
+
+| Переменная | По умолчанию | Описание |
+| --- | --- | --- |
+| `DOCKERCODE_IMAGE` | `opencode-dev:2.0.0` | Тег обычного образа |
+| `DOCKERCODE_SAFE_IMAGE` | `opencode-safe-agent-dev:2.0.0` | Тег safe-образа |
+| `DOCKERCODE_NAME` | авто (`dockercode-<proj>-<hash8>`) | Имя контейнера |
+| `DOCKERCODE_NETWORK` | `bridge` | `bridge` \| `desktop` \| `host` (обычный режим) |
+| `DOCKERCODE_SAFE_CPUS` | `4` | Лимит CPU в safe-mode |
+| `DOCKERCODE_SAFE_MEMORY` | `8g` | Лимит RAM в safe-mode |
+| `DOCKERCODE_SAFE_PIDS` | `512` | Лимит процессов в safe-mode |
+| `DOCKERCODE_SAFE_CONFIG` | шаблон `safe-opencode.json` | Путь к системному safe-конфигу |
+| `LEMONADE_SOCKET` | `$XDG_RUNTIME_DIR/dockercode-lemonade.sock` | Путь хостового сокета релея |
+| `LEMONADE_BASE_URL` | зависит от сети | Адрес модели (обычный режим) |
+| `LEMONADE_MODEL_ID` | `Qwen3.8-Flash-Next-GGUF` | Id модели |
+| `DOCKERCODE_PASS_MOONSHOT=1` | выкл | Передать `MOONSHOT_API_KEY` (обычный режим) |
+| `OPENCODE_DOCKER_TEMPLATE_DIR` | `~/.config/dockercode/templates` | Папка шаблонов |
+
+Старые имена `OPENCODE_DOCKER_*` поддерживаются как алиасы.
+
+Если Lemonade на Linux-хосте слушает только `127.0.0.1`, используйте
+`DOCKERCODE_NETWORK=host dockercode`; для Docker Desktop —
+`DOCKERCODE_NETWORK=desktop dockercode`.
+
+## Шаблоны
+
+Заготовки лежат в `~/.config/dockercode/templates/`
+(при установке мигрируют из старой папки `oc-docker`):
+
+| Путь относительно templates/ | Куда попадает |
+| --- | --- |
+| `docker/Dockerfile` | Корень проекта, если файл отсутствует |
+| `docker/.dockerignore` | Корень проекта, если файл отсутствует |
+| `git/.gitignore` | Правила добавляются в `.gitignore` проекта |
+| `opencode/opencode.jsonc` | Корень проекта, если ещё нет конфига |
+| `opencode/cli.json` | `~/.config/opencode/cli.json` в контейнере |
+| `opencode/safe-opencode.json` | `/etc/opencode/opencode.json` (ro) в safe-mode |
+| `opencode/skills/` | `.opencode/skills/` проекта |
+| `opencode/themes/` | `~/.config/opencode/themes/` при каждом запуске |
+
+Существующие файлы не перезаписываются — добавляются только новые.
+
+## Структура репозитория
+
+```
+dockercode              лаунчер (устанавливается в ~/.local/bin)
+Dockerfile              базовый образ opencode-dev:2.0.0 (пользователи node + agent)
+Dockerfile.safe         надстройка opencode-safe-agent-dev:2.0.0 (без git, +socat)
+docker-entrypoint.sh    старт: копирование конфигов; в safe-mode — мост сокета
+install.sh              установка лаунчера и миграция шаблонов
+oc-docker.legacy        предыдущая версия лаунчера (справочно)
+templates/              заготовки конфигов и проектных Dockerfile
+research.md             исследование архитектуры safe-mode
+```
+
+## Возврат к сессии и отладка
+
+- Отсоединение от UI OpenCode: `Ctrl+P`, затем `Ctrl+Q`; возврат —
+  `docker attach dockercode-<proj>-<hash>` или `dockercode shell` для bash.
+- Контейнер persistent: после `stop` данные сессий и установленные через
+  `dockercode install` пакеты сохраняются до `clean`.
+- Проверить режим и метки: `docker inspect dockercode-<proj>-<hash>`.
+
+## Миграция с oc-docker
+
+1. `./install.sh` поставит `dockercode` и перенесёт шаблоны из
+   `~/.config/oc-docker/templates/`; старый бинарник останется работать.
+2. Соберите образ с новым тегом `opencode-dev:2.0.0` (или задайте
+   `DOCKERCODE_IMAGE=opencode-dev:1.0.0`).
+3. Существующий контейнер `opencode-project` вашего проекта будет подхвачен
+   автоматически; новые проекты получают имена `dockercode-*`.
