@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG OPENCODE_BASE_IMAGE=opencode-dev:1.0.0
+ARG OPENCODE_BASE_IMAGE=opencode-dev:2.0.0
 FROM ${OPENCODE_BASE_IMAGE}
 
 # Add project-specific system packages here if needed.

@@ -20,6 +20,7 @@
 
 # Temporary initialization files
 /.oc-docker.*
+/.dockercode.*
 
 # Keep the project environment recipe and shared ignore rules
 !/Dockerfile

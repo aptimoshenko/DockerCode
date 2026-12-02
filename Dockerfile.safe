@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+# Safe-mode image for dockercode: local-model, offline-capable sandbox.
+# Inherits the standard dev image, then hardens it:
+#   - git is purged completely (no VCS inside the confidential workspace)
+#   - socat is added (unix-socket relay bridge for the local model server)
+#   - an unprivileged "agent" user is created (no sudo, no group membership)
+# The launcher (dockercode start --safe) runs the agent as this user and
+# mounts a read-only system config that overrides anything in /workspace.
+
+ARG OPENCODE_BASE_IMAGE=opencode-dev:2.0.0
+FROM ${OPENCODE_BASE_IMAGE}
+
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends socat \
+    && apt-get purge -y --auto-remove git git-man \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-ca-certificates --fresh >/dev/null 2>&1 || true \
+    && npm cache clean --force \
+    && pip3 install --no-cache-dir --upgrade pip setuptools wheel 2>/dev/null || true
+
+# Unprivileged user for the agent; deliberately NOT a member of the `node`
+# group so it cannot write to node-owned files (e.g. global npm packages).
+RUN groupadd --system --gid 1001 agent \
+    && useradd --system --uid 1001 --gid 1001 \
+        --home-dir /home/agent --shell /bin/bash --no-create-home agent \
+    && install -d -m 0755 -o agent -g agent /home/agent \
+    && install -d -m 0700 -o agent -g agent \
+        /home/agent/.config /home/agent/.local/share \
+        /home/agent/.cache \
+    && install -d -m 0755 /etc/opencode
+
+ENV HOME=/home/agent \
+    XDG_CONFIG_HOME=/home/agent/.config \
+    XDG_DATA_HOME=/home/agent/.local/share \
+    XDG_CACHE_HOME=/home/agent/.cache
+
+WORKDIR /workspace
