@@ -13,7 +13,7 @@ GCC/CMake/Ninja, Git) изолировано в образе.
 | Сеть | bridge / host, доступ к интернету | `--network none` — IP-стека нет вообще |
 | Модель | Lemonade на хосте + облачные ключи | Только локальная модель через unix-сокет |
 | Пользователь агента | `node` (uid = ваш uid) | непривилегированный `agent` (1001:1001), без sudo |
-| Установка пакетов агентом | через `dockercode install` | запрещена по дизайну |
+| Установка пакетов агентом | через `dockercode install` / `upgrade` | запрещена по дизайну |
 | Git внутри контейнера | есть | удалён из образа полностью |
 | Конфиг OpenCode | проектный `opencode.jsonc` | системный read-only конфиг перебивает проектный |
 | Лимиты ресурсов | без ограничений | CPU / RAM / PIDs ограничены |
@@ -118,7 +118,9 @@ dockercode --safe
   снапшоты/undo OpenCode в safe-mode не работают, откат изменений на вас.
 - **Лимиты ресурсов** — `--cpus`, `--memory`, `--pids-limit`, tmpfs на `/tmp` и
   `~/.cache`, чтобы фоновая сборка confidential-проекта не мешала работе в других
-  репозиториях.
+  репозиториях. Настраиваются переменными `DOCKERCODE_SAFE_CPUS` /
+  `DOCKERCODE_SAFE_MEMORY` / `DOCKERCODE_SAFE_PIDS` (см. ниже), действуют только
+  при создании контейнера.
 - **Никаких API-ключей** — переменные окружения облачных провайдеров не
   передаются вообще.
 
@@ -184,6 +186,22 @@ dockercode install htop python3-pip cmake
   пакет в проектный `Dockerfile` (`USER root → RUN apt-get install → USER node`)
   и пересоберите дочерний образ.
 
+### `dockercode upgrade [--yes|-y]`
+
+Обновить **все** установленные пакеты контейнера до последних доступных версий
+(`apt-get update && apt-get upgrade -y` от root). Без `--yes` запрашивает
+подтверждение; обновление выполняется неинтерактивно (конфиги пакетов не
+перезаписываются промптом):
+
+```bash
+dockercode upgrade          # со списком изменений и подтверждением y/N
+dockercode upgrade --yes    # без подтверждения (для скриптов)
+```
+
+Ограничения — как у `install`: в safe-mode запрещена, изменения живут до
+пересоздания контейнера. Чтобы обновления сохранялись между пересборками,
+периодически пересобирайте базовый образ (`docker build -t opencode-dev:2.0.0 -f Dockerfile .`).
+
 ### `dockercode status`
 
 Состояние контейнера проекта: имя, статус, образ, режим (`normal`/`safe`):
@@ -241,6 +259,27 @@ dockercode stop && dockercode clean   # полный цикл перед пер�
 | `OPENCODE_DOCKER_TEMPLATE_DIR` | `~/.config/dockercode/templates` | Папка шаблонов |
 
 Старые имена `OPENCODE_DOCKER_*` поддерживаются как алиасы.
+
+### Настройка лимитов ресурсов safe-mode
+
+Лимиты передаются в `docker run` как `--cpus` / `--memory` / `--pids-limit` и
+применяются только в safe-mode:
+
+```bash
+# временное изменение — переменные перед командой
+DOCKERCODE_SAFE_CPUS=2 DOCKERCODE_SAFE_MEMORY=4g DOCKERCODE_SAFE_PIDS=256 \
+  dockercode start --safe
+
+# постоянное — добавить в ~/.bashrc / ~/.profile
+export DOCKERCODE_SAFE_CPUS=2
+export DOCKERCODE_SAFE_MEMORY=4g
+```
+
+Форматы значений: CPU — дробное число ядер (`0.5`, `2`, `4`); память — с суффиксом
+`k`/`m`/`g` или `unlimited`; PIDs — целое число процессов. Лимиты «зашиваются» в
+контейнер при создании, поэтому после изменения значений нужно пересоздать его:
+`dockercode stop && dockercode clean && dockercode start --safe`. Проверить
+фактические лимиты работающего контейнера: `docker inspect <name> | grep -iE "NanoCpus|Memory|PidsLimit"`.
 
 Если Lemonade на Linux-хосте слушает только `127.0.0.1`, используйте
 `DOCKERCODE_NETWORK=host dockercode`; для Docker Desktop —

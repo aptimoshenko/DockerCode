@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # dockercode — launcher for the OpenCode full-stack dev container.
-# Usage: dockercode [start|shell|install|status|logs|stop|clean] [args...] [--safe]
+# Usage: dockercode [start|shell|install|upgrade|status|logs|stop|clean] [args...] [--safe]
 
 script_source=${BASH_SOURCE[0]}
 while [[ -L "$script_source" ]]; do
@@ -32,6 +32,8 @@ Commands:
                         --safe   confidential mode: no network, local model only
   shell               Open an interactive bash session in the running container
   install <pkg...>    apt-get install packages inside the container (not in safe mode)
+  upgrade             apt-get update && apt-get upgrade -y in the container (not in safe mode)
+                        --yes   skip the confirmation prompt
   status              Show container state (docker ps format)
   logs [-f]           Show agent logs (-f to follow)
   stop                Stop the container
@@ -56,11 +58,19 @@ Environment:
   LEMONADE_SOCKET             Host unix socket for safe-mode relay
   OPENCODE_DOCKER_*           Legacy aliases of the above are honoured
 
+Safe-mode resource limits are applied via docker run --cpus/--memory/--pids-limit:
+  DOCKERCODE_SAFE_CPUS=2 DOCKERCODE_SAFE_MEMORY=4g DOCKERCODE_SAFE_PIDS=256 \
+    dockercode start --safe
+Memory accepts k/m/g suffixes; use "unlimited" to drop the cap. Limits only
+apply at container creation, so run "dockercode clean" before restarting with
+new values.
+
 Examples:
   cd ~/projects/my-app && dockercode
   dockercode --safe
   dockercode shell
   dockercode install htop python3-pip
+  dockercode upgrade --yes
   dockercode stop && dockercode clean
 EOF
 }
@@ -399,6 +409,43 @@ cmd_install() {
   printf 'Installed into %s (note: lost on container recreation; bake into the image to persist).\n' "$CNAME"
 }
 
+cmd_upgrade() {
+  resolve_container
+  local assume_yes=false arg
+  for arg in "$@"; do
+    case $arg in
+      --yes|-y) assume_yes=true ;;
+      *)
+        printf 'Unknown option for upgrade: %s\n' "$arg" >&2
+        exit 2
+        ;;
+    esac
+  done
+  if [[ "$CMODE" == safe ]]; then
+    printf 'Upgrading packages is disabled in safe mode by design.\n' >&2
+    printf 'Update the image build instead (Dockerfile.safe) and rebuild it.\n' >&2
+    exit 1
+  fi
+  if ! container_running "$CNAME"; then
+    printf 'Container %s is not running. Start it first.\n' "$CNAME" >&2
+    exit 1
+  fi
+  if [[ "$assume_yes" != true ]]; then
+    printf 'Upgrade all installed packages in %s to their latest available versions? [y/N] ' "$CNAME" >&2
+    local reply
+    if ! read -r reply || [[ ! "$reply" =~ ^[Yy]$ ]]; then
+      printf 'Aborted.\n' >&2
+      exit 0
+    fi
+  fi
+  docker exec -u root "$CNAME" apt-get update
+  # never let a conffile prompt hang a non-interactive session
+  docker exec -u root -e DEBIAN_FRONTEND=noninteractive \
+    "$CNAME" apt-get -o Dpkg::Options::=--force-confdef \
+    -o Dpkg::Options::=--force-confold upgrade -y
+  printf 'Upgraded packages in %s (note: lost on container recreation; bake into the image to persist).\n' "$CNAME"
+}
+
 cmd_status() {
   resolve_container
   docker ps -a --filter "name=^${CNAME}$" \
@@ -450,6 +497,7 @@ case "$sub" in
   start) cmd_start "$@" ;;
   shell) cmd_shell "$@" ;;
   install) cmd_install "$@" ;;
+  upgrade) cmd_upgrade "$@" ;;
   status) cmd_status "$@" ;;
   logs) cmd_logs "$@" ;;
   stop) cmd_stop "$@" ;;
