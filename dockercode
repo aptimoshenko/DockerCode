@@ -28,46 +28,62 @@ usage() {
 Usage: dockercode [command] [options] [-- pass-through args]
 
 Commands:
-  start [args]        Build nothing; prepare project and run the agent (default)
-                        --safe   confidential mode: no network, local model only
+  start [args]        Prepare project and run the agent (default command)
+                        --safe     confidential mode: no network, local model only
+                        --limits   interactive wizard to pick resource limits
   shell               Open an interactive bash session in the running container
   install <pkg...>    apt-get install packages inside the container (not in safe mode)
   upgrade             apt-get update && apt-get upgrade -y in the container (not in safe mode)
                         --yes   skip the confirmation prompt
+  config              Show current configuration and saved resource limits
+  config set          Save resource limits interactively (wizard)
+  config set --cpus N --memory SIZE --pids N   Save limits non-interactively
   status              Show container state (docker ps format)
   logs [-f]           Show agent logs (-f to follow)
   stop                Stop the container
   clean               Remove the container (stopped or running)
 
-Options:
+Options (start):
   --name NAME         Override the container name (default: dockercode-<project>-<hash8>)
   --safe              Start in confidential safe mode (alias: safe / start --safe)
+  --limits            Interactively choose CPU/memory/PID limits for this container
+  --cpus N|unlimited  CPU limit for this container (non-interactive)
+  --memory SIZE       Memory limit, e.g. 2g / 512m / unlimited (non-interactive)
+  --pids N|unlimited  Process limit, e.g. 512 / unlimited (non-interactive)
   -h, --help          Show this help
+
+Resource limits:
+  Limits apply to BOTH modes and default to "unlimited" (no caps).
+  Precedence: CLI flags > saved per-container profile > env vars > defaults.
+  Saved profiles live in ~/.config/dockercode/limits.conf:
+    [global]            fallback for any new container
+    [container NAME]    per-container overrides (created by "dockercode config set")
+  Env vars: DOCKERCODE_CPUS / DOCKERCODE_MEMORY / DOCKERCODE_PIDS
+  (legacy DOCKERCODE_SAFE_* names still work as safe-mode-only fallbacks).
+  Limits take effect only at container creation — after changing them run:
+    dockercode stop && dockercode clean && dockercode start
 
 Environment:
   DOCKERCODE_IMAGE            Dev image tag (default: opencode-dev:2.0.0)
   DOCKERCODE_SAFE_IMAGE       Safe image tag (default: opencode-safe-agent-dev:2.0.0)
   DOCKERCODE_NAME             Container name override
   DOCKERCODE_NETWORK          bridge | desktop | host (normal mode only)
-  DOCKERCODE_SAFE_CPUS        CPU limit in safe mode (default: 4)
-  DOCKERCODE_SAFE_MEMORY      Memory limit in safe mode (default: 8g)
-  DOCKERCODE_SAFE_PIDS        PID limit in safe mode (default: 512)
+  DOCKERCODE_CPUS             CPU limit, both modes (default: unlimited)
+  DOCKERCODE_MEMORY           Memory limit, both modes (default: unlimited)
+  DOCKERCODE_PIDS             PID limit, both modes (default: unlimited)
+  DOCKERCODE_SAFE_CPUS/MEMORY/PIDS  Legacy safe-mode-only fallbacks
   DOCKERCODE_PASS_MOONSHOT    Set to 1 to pass MOONSHOT_API_KEY (normal mode)
   LEMONADE_BASE_URL           Model server URL (normal mode)
   LEMONADE_MODEL_ID           Model id (default: Qwen3.8-Flash-Next-GGUF)
   LEMONADE_SOCKET             Host unix socket for safe-mode relay
   OPENCODE_DOCKER_*           Legacy aliases of the above are honoured
 
-Safe-mode resource limits are applied via docker run --cpus/--memory/--pids-limit:
-  DOCKERCODE_SAFE_CPUS=2 DOCKERCODE_SAFE_MEMORY=4g DOCKERCODE_SAFE_PIDS=256 \
-    dockercode start --safe
-Memory accepts k/m/g suffixes; use "unlimited" to drop the cap. Limits only
-apply at container creation, so run "dockercode clean" before restarting with
-new values.
-
 Examples:
   cd ~/projects/my-app && dockercode
   dockercode --safe
+  dockercode start --limits            # interactive wizard, then starts
+  dockercode start --cpus 2 --memory 4g
+  dockercode config set                # save limits for future starts
   dockercode shell
   dockercode install htop python3-pip
   dockercode upgrade --yes
@@ -236,6 +252,177 @@ init_project() {
   fi
 }
 
+# ---- resource limits ------------------------------------------------------
+# Precedence: CLI flags > saved per-container profile > [global] profile >
+# env vars (DOCKERCODE_{CPUS,MEMORY,PIDS}, legacy DOCKERCODE_SAFE_* as a
+# safe-mode-only fallback) > defaults ("unlimited" = no cap, both modes).
+
+limits_conf=${DOCKERCODE_LIMITS_FILE:-$config_home/dockercode/limits.conf}
+
+LIMIT_CPUS=unlimited
+LIMIT_MEMORY=unlimited
+LIMIT_PIDS=unlimited
+LIMITS_SOURCE=default
+
+valid_cpus() {
+  [[ $1 == unlimited || $1 =~ ^(0|[1-9][0-9]*)(\.[0-9]+)?$ ]]
+}
+
+valid_memory() {
+  [[ $1 == unlimited || $1 =~ ^[0-9]+([kKmMgG][bB])?$ ]]
+}
+
+valid_pids() {
+  [[ $1 == unlimited || $1 =~ ^[1-9][0-9]*$ ]]
+}
+
+set_limit() {
+  local kind=$1 value=$2
+  case $kind in
+    cpus)
+      valid_cpus "$value" || { printf 'Invalid CPU limit: %s (number of cores or "unlimited")\n' "$value" >&2; exit 2; } ;;
+    memory)
+      valid_memory "$value" || { printf 'Invalid memory limit: %s (e.g. 512m, 4g, "unlimited")\n' "$value" >&2; exit 2; } ;;
+    pids)
+      valid_pids "$value" || { printf 'Invalid PID limit: %s (positive integer or "unlimited")\n' "$value" >&2; exit 2; } ;;
+    *) printf 'set_limit: unknown kind: %s\n' "$kind" >&2; exit 2 ;;
+  esac
+  printf -v "LIMIT_${kind^^}" '%s' "$value"
+}
+
+profile_get() {
+  # profile_get <section> <key> — prints the value if found.
+  awk -F '=' -v s="[$1]" -v k="$2" \
+    '$0==s{f=1;next} /^\[/{f=0} f && $1~("^[ \\t]*" k "[ \\t]*$"){sub(/^[^=]*=[ \\t]*/,"");print}' \
+    -- "$limits_conf" 2>/dev/null | tail -n1 || true
+}
+
+profile_set() {
+  # profile_set <section> <key> <value> — in-place upsert, temp file + mv.
+  local section=$1 key=$2 value=$3 tmp
+  mkdir -p -- "$(dirname -- "$limits_conf")"
+  [[ -f "$limits_conf" ]] || : > "$limits_conf"
+  tmp=$(mktemp -- "${limits_conf}.XXXXXX")
+  awk -v s="[$section]" -v k="$key" -v v="$value" '
+    BEGIN { done = 0; ins = 0 }
+    {
+      if ($0 == s) { print; ins = 1; next }
+      if (ins && !done && $0 ~ ("^[ \t]*" k "[ \t]*=")) { print k "=" v; done = 1; next }
+      if (ins && $0 ~ /^\[/) { if (!done) { print k "=" v; done = 1 }; ins = 0 }
+      print
+    }
+    END {
+      if (ins && !done) print k "=" v
+      if (!done && !ins) { print s; print k "=" v }
+    }' -- "$limits_conf" > "$tmp"
+  mv -- "$tmp" "$limits_conf"
+}
+
+env_default() {
+  local var=$1 legacy=$2 val
+  val=${!var:-}
+  if [[ -z "$val" ]]; then
+    val=${!legacy:-}
+    # legacy DOCKERCODE_SAFE_* only ever applied to safe mode
+    if [[ -n "$val" && "$MODE" != safe ]]; then val=; fi
+  fi
+  printf '%s' "${val:-unlimited}"
+}
+
+resolve_limits() {
+  # Call after CNAME and MODE are set. Explicit flags (--cpus/--memory/--pids)
+  # passed as arguments override the resolved base value, value by value.
+  local p base
+  if [[ -n "$CNAME" ]] && p=$(profile_get "container $CNAME" limit); [[ -n "$p" ]]; then
+    base=$p; LIMITS_SOURCE=profile
+  elif p=$(profile_get global limit); [[ -n "$p" ]]; then
+    base=$p; LIMITS_SOURCE=global
+  else
+    base="$(env_default DOCKERCODE_CPUS DOCKERCODE_SAFE_CPUS),$(env_default DOCKERCODE_MEMORY DOCKERCODE_SAFE_MEMORY),$(env_default DOCKERCODE_PIDS DOCKERCODE_SAFE_PIDS)"
+    LIMITS_SOURCE=env-or-default
+  fi
+  IFS=',' read -r LIMIT_CPUS LIMIT_MEMORY LIMIT_PIDS <<< "$base"
+  set_limit cpus "$LIMIT_CPUS"
+  set_limit memory "$LIMIT_MEMORY"
+  set_limit pids "$LIMIT_PIDS"
+  while (( $# )); do
+    case $1 in
+      --cpus)   set_limit cpus "${2:?--cpus requires a value}"; LIMITS_SOURCE=cli; shift 2 ;;
+      --memory) set_limit memory "${2:?--memory requires a value}"; LIMITS_SOURCE=cli; shift 2 ;;
+      --pids)   set_limit pids "${2:?--pids requires a value}"; LIMITS_SOURCE=cli; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+}
+
+add_limit_args() {
+  [[ $LIMIT_CPUS == unlimited ]]   || args+=(--cpus "$LIMIT_CPUS")
+  [[ $LIMIT_MEMORY == unlimited ]] || args+=(--memory "$LIMIT_MEMORY")
+  [[ $LIMIT_PIDS == unlimited ]]   || args+=(--pids-limit "$LIMIT_PIDS")
+}
+
+prompt_choice() {
+  # prompt_choice <title> <default-index> <opt1> [<opt2> ...] -> echoes value
+  local title=$1 def=$2; shift 2
+  local i=1 opt reply max=$#
+  printf '\n%s:\n' "$title" >&2
+  for opt in "$@"; do
+    printf '  %d) %s%s\n' "$i" "$opt" \
+      "$([[ $i == "$def" ]] && printf ' (default, Enter)')" >&2
+    ((i++)) || true
+  done
+  while :; do
+    printf 'Select [1-%d]: ' "$max" >&2
+    if ! read -r reply; then
+      printf 'No interactive input, using default: %s\n' "${@:def:1}" >&2
+      break
+    fi
+    reply=${reply:-$def}
+    if [[ "$reply" =~ ^[0-9]+$ ]] && (( reply >= 1 && reply <= max )); then
+      def=$reply
+      break
+    fi
+    printf 'Please enter a number between 1 and %d.\n' "$max" >&2
+  done
+  printf '%s' "${@:def:1}"
+}
+
+limits_wizard() {
+  # Sets LIMIT_CPUS / LIMIT_MEMORY / LIMIT_PIDS from interactive menus.
+  local total_cores mem_g cpu_reply mem_reply pid_reply mg
+  total_cores=$(nproc 2>/dev/null || echo 4)
+  mem_g=$(awk '/MemTotal/ {print int($2/1024/1024)}' /proc/meminfo 2>/dev/null || echo 8)
+
+  cpu_reply=$(prompt_choice 'CPU limit' 1 \
+    "Unlimited" "Quarter (0.25)" "Half (0.5)" "1" "2" "4" "$total_cores")
+  case $cpu_reply in
+    Unlimited*) LIMIT_CPUS=unlimited ;;
+    Quarter*)   LIMIT_CPUS=0.25 ;;
+    Half*)      LIMIT_CPUS=0.5 ;;
+    *)          LIMIT_CPUS=$cpu_reply ;;
+  esac
+
+  local mem_opts=(Unlimited)
+  for mg in 1 2 4 8 16 32 64; do
+    [[ $mg -le $mem_g ]] && mem_opts+=("${mg}g")
+  done
+  mem_reply=$(prompt_choice 'Memory limit' 1 "${mem_opts[@]}")
+  [[ $mem_reply == Unlimited* ]] && LIMIT_MEMORY=unlimited || LIMIT_MEMORY=$mem_reply
+
+  pid_reply=$(prompt_choice 'Process (PID) limit' 1 \
+    "Unlimited" "128" "256" "512" "1024")
+  [[ $pid_reply == Unlimited* ]] && LIMIT_PIDS=unlimited || LIMIT_PIDS=$pid_reply
+
+  set_limit cpus "$LIMIT_CPUS"
+  set_limit memory "$LIMIT_MEMORY"
+  set_limit pids "$LIMIT_PIDS"
+  LIMITS_SOURCE=wizard
+}
+
+print_limits() {
+  printf 'CPU: %s | Memory: %s | PIDs: %s\n' "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS"
+}
+
 # ---- docker run argument builders -----------------------------------------
 
 add_bind() {
@@ -249,10 +436,12 @@ common_run_args() {
     -i
     --label "com.dockercode.project=$project"
     --label "com.dockercode.mode=$MODE"
+    --label "com.dockercode.limits=$LIMIT_CPUS,$LIMIT_MEMORY,$LIMIT_PIDS"
   )
   if [[ -t 0 && -t 1 ]]; then
     args+=(-t)
   fi
+  add_limit_args
 }
 
 run_normal() {
@@ -321,6 +510,7 @@ run_safe() {
   sd=$(cd -- "$sd" && pwd -P)
 
   # Perimeter: no network stack at all; loopback stays available.
+  # Resource limits come from resolve_limits (add_limit_args in common_run_args).
   args+=(
     --network none
     --cap-drop=ALL
@@ -328,9 +518,6 @@ run_safe() {
     --user 1001:1001
     --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777
     --tmpfs /home/agent/.cache:rw,nosuid,nodev,size=256m,mode=700
-    --cpus "${DOCKERCODE_SAFE_CPUS:-4}"
-    --memory "${DOCKERCODE_SAFE_MEMORY:-8g}"
-    --pids-limit "${DOCKERCODE_SAFE_PIDS:-512}"
   )
 
   add_bind "$project" /workspace
@@ -357,16 +544,35 @@ run_safe() {
 # ---- subcommands ----------------------------------------------------------
 
 cmd_start() {
-  local passthrough=()
+  local passthrough=() limit_cli=() interactive=false arg
   while (( $# )); do
     case $1 in
       --safe) SAFE=true; shift ;;
       --name) CNAME_OVERRIDE=${2:?--name requires a value}; DOCKERCODE_NAME=$CNAME_OVERRIDE; shift 2 ;;
+      --limits) interactive=true; shift ;;
+      --cpus|--memory|--pids)
+        [[ -n ${2:-} ]] || { printf '%s requires a value\n' "$1" >&2; exit 2; }
+        limit_cli+=("$1" "$2"); shift 2 ;;
       --) shift; passthrough=("$@"); break ;;
       *) passthrough+=("$1"); shift ;;
     esac
   done
   init_project
+  resolve_container 1 || true
+  if [[ "$interactive" == true ]]; then
+    # wizard picks become the base; explicit CLI flags still override them
+    limits_wizard
+    local w_cpus=$LIMIT_CPUS w_memory=$LIMIT_MEMORY w_pids=$LIMIT_PIDS
+    resolve_limits ${limit_cli[@]+"${limit_cli[@]}"}
+    if (( ${#limit_cli[@]} == 0 )); then
+      LIMIT_CPUS=$w_cpus LIMIT_MEMORY=$w_memory LIMIT_PIDS=$w_pids
+      LIMITS_SOURCE=wizard
+    fi
+  else
+    resolve_limits ${limit_cli[@]+"${limit_cli[@]}"}
+  fi
+  printf 'Resource limits (%s): CPU=%s Memory=%s PIDs=%s\n' \
+    "$LIMITS_SOURCE" "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS" >&2
   if [[ "$SAFE" == true ]]; then
     run_safe "${passthrough[@]}"
   else
@@ -452,6 +658,60 @@ cmd_status() {
     --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Label "com.dockercode.mode"}}'
 }
 
+cmd_config() {
+  local sub=${1:-show}; shift || true
+  case $sub in
+    show)
+      resolve_container 1 || true
+      CNAME=${CNAME:-$(auto_name)}
+      MODE=${CMODE:-normal}
+      resolve_limits
+      printf 'Project:   %s\n' "$project"
+      printf 'Container: %s (mode: %s)\n' "$CNAME" "${CMODE:-$MODE}"
+      printf 'Limits file: %s\n' "$limits_conf"
+      printf 'Effective limits (%s): CPU=%s Memory=%s PIDs=%s\n' \
+        "$LIMITS_SOURCE" "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS"
+      if [[ -f "$limits_conf" ]]; then
+        printf '\nSaved profiles:\n'
+        sed 's/^/  /' -- "$limits_conf"
+      fi
+      ;;
+    set)
+      MODE=${MODE:-normal}
+      local target=global
+      local cli=()
+      while (( $# )); do
+        case $1 in
+          --global) target=global; shift ;;
+          --container) target="container ${2:?--container requires a name}"; shift 2 ;;
+          --cpus|--memory|--pids) cli+=("$1" "${2:?$1 requires a value}"); shift 2 ;;
+          *) printf 'Unknown option for config set: %s\n' "$1" >&2; exit 2 ;;
+        esac
+      done
+      if (( ${#cli[@]} )); then
+        resolve_limits "${cli[@]}"
+      else
+        limits_wizard
+      fi
+      if [[ $target == container* ]]; then
+        profile_set "$target" limit "$LIMIT_CPUS,$LIMIT_MEMORY,$LIMIT_PIDS"
+      else
+        profile_set global limit "$LIMIT_CPUS,$LIMIT_MEMORY,$LIMIT_PIDS"
+      fi
+      printf 'Saved limits to [%s] in %s: CPU=%s Memory=%s PIDs=%s\n' \
+        "${target#container }" "$limits_conf" "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS" >&2
+      if [[ $target != global ]]; then
+        printf 'Note: applies the next time container "%s" is created (clean + start).\n' \
+          "${target#container }" >&2
+      fi
+      ;;
+    *)
+      printf 'Usage: dockercode config [show|set [--global|--container NAME] [--cpus N --memory S --pids N]]\n' >&2
+      exit 2
+      ;;
+  esac
+}
+
 cmd_logs() {
   resolve_container
   if [[ ${1:-} == -f ]]; then
@@ -498,6 +758,7 @@ case "$sub" in
   shell) cmd_shell "$@" ;;
   install) cmd_install "$@" ;;
   upgrade) cmd_upgrade "$@" ;;
+  config) cmd_config "$@" ;;
   status) cmd_status "$@" ;;
   logs) cmd_logs "$@" ;;
   stop) cmd_stop "$@" ;;
