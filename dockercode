@@ -27,17 +27,24 @@ usage() {
   cat >&2 <<'EOF'
 Usage: dockercode [command] [options] [-- pass-through args]
 
+Running "dockercode" with no arguments opens the interactive TUI menu.
+
 Commands:
-  start [args]        Prepare project and run the agent (default command)
+  (no args)           Interactive menu: create/start a container, pick mode,
+                      mounts, name and resource limits from terminal lists
+  start [args]        Prepare project and run the agent (non-interactive)
                         --safe     confidential mode: no network, local model only
-                        --limits   interactive wizard to pick resource limits
+                        --name NAME        container name override
+                        --mount-git        also mount the host git binary into
+                                           the container (read-only)
+                        --cpus|--memory|--pids V   resource limits for this run
+                        --no-limits        start without any resource caps
   shell               Open an interactive bash session in the running container
   install <pkg...>    apt-get install packages inside the container (not in safe mode)
   upgrade             apt-get update && apt-get upgrade -y in the container (not in safe mode)
                         --yes   skip the confirmation prompt
-  config              Show current configuration and saved resource limits
-  config set          Save resource limits interactively (wizard)
-  config set --cpus N --memory SIZE --pids N   Save limits non-interactively
+  config              Show current configuration and saved settings
+  config set          Save defaults interactively (mode, mounts, limits)
   status              Show container state (docker ps format)
   logs [-f]           Show agent logs (-f to follow)
   stop                Stop the container
@@ -46,18 +53,21 @@ Commands:
 Options (start):
   --name NAME         Override the container name (default: dockercode-<project>-<hash8>)
   --safe              Start in confidential safe mode (alias: safe / start --safe)
-  --limits            Interactively choose CPU/memory/PID limits for this container
+  --mount-git         Mount the host git binary + libs into the container (ro)
   --cpus N|unlimited  CPU limit for this container (non-interactive)
   --memory SIZE       Memory limit, e.g. 2g / 512m / unlimited (non-interactive)
   --pids N|unlimited  Process limit, e.g. 512 / unlimited (non-interactive)
+  --no-limits         Ignore saved/env limits; start with no resource caps
   -h, --help          Show this help
 
 Resource limits:
   Limits apply to BOTH modes and default to "unlimited" (no caps).
-  Precedence: CLI flags > saved per-container profile > env vars > defaults.
-  Saved profiles live in ~/.config/dockercode/limits.conf:
-    [global]            fallback for any new container
-    [container NAME]    per-container overrides (created by "dockercode config set")
+  Precedence: CLI flags > saved per-container profile > global profile
+  (config.json / limits.conf) > env vars > defaults.
+  Saved profiles live in ~/.config/dockercode/config.json (and, for limits
+  only, legacy limits.conf):
+    [global] / "global"      defaults for any new container
+    [container NAME]         per-container overrides
   Env vars: DOCKERCODE_CPUS / DOCKERCODE_MEMORY / DOCKERCODE_PIDS
   (legacy DOCKERCODE_SAFE_* names still work as safe-mode-only fallbacks).
   Limits take effect only at container creation — after changing them run:
@@ -72,6 +82,7 @@ Environment:
   DOCKERCODE_MEMORY           Memory limit, both modes (default: unlimited)
   DOCKERCODE_PIDS             PID limit, both modes (default: unlimited)
   DOCKERCODE_SAFE_CPUS/MEMORY/PIDS  Legacy safe-mode-only fallbacks
+  DOCKERCODE_MOUNT_GIT        Set to 1 to mount host git into the container
   DOCKERCODE_PASS_MOONSHOT    Set to 1 to pass MOONSHOT_API_KEY (normal mode)
   LEMONADE_BASE_URL           Model server URL (normal mode)
   LEMONADE_MODEL_ID           Model id (default: Qwen3.8-Flash-Next-GGUF)
@@ -79,11 +90,11 @@ Environment:
   OPENCODE_DOCKER_*           Legacy aliases of the above are honoured
 
 Examples:
-  cd ~/projects/my-app && dockercode
-  dockercode --safe
-  dockercode start --limits            # interactive wizard, then starts
-  dockercode start --cpus 2 --memory 4g
-  dockercode config set                # save limits for future starts
+  cd ~/projects/my-app && dockercode   # interactive menu
+  dockercode start                     # direct start, normal mode
+  dockercode start --safe --name myproj
+  dockercode start --mount-git --cpus 2 --memory 4g
+  dockercode config set                # save defaults for future starts
   dockercode shell
   dockercode install htop python3-pip
   dockercode upgrade --yes
@@ -258,11 +269,13 @@ init_project() {
 # safe-mode-only fallback) > defaults ("unlimited" = no cap, both modes).
 
 limits_conf=${DOCKERCODE_LIMITS_FILE:-$config_home/dockercode/limits.conf}
+dockercode_config=${DOCKERCODE_CONFIG_FILE:-$config_home/dockercode/config.json}
 
 LIMIT_CPUS=unlimited
 LIMIT_MEMORY=unlimited
 LIMIT_PIDS=unlimited
 LIMITS_SOURCE=default
+MOUNT_GIT=${DOCKERCODE_MOUNT_GIT:-0}
 
 valid_cpus() {
   [[ $1 == unlimited || $1 =~ ^(0|[1-9][0-9]*)(\.[0-9]+)?$ ]]
@@ -295,6 +308,77 @@ profile_get() {
   awk -F '=' -v s="[$1]" -v k="$2" \
     '$0==s{f=1;next} /^\[/{f=0} f && $1~("^[ \\t]*" k "[ \\t]*$"){sub(/^[^=]*=[ \\t]*/,"");print}' \
     -- "$limits_conf" 2>/dev/null | tail -n1 || true
+}
+
+# ---- JSON config (dockercode_config) ---------------------------------------
+# ~/.config/dockercode/config.json:
+#   { "global":    { "mode": "normal|safe", "mount_git": false,
+#                    "limits": {"cpus":"unlimited","memory":"unlimited","pids":"unlimited"} },
+#     "container": { "<name>": { ...same keys... } } }
+
+cfg_has_json() { command -v python3 >/dev/null 2>&1 && [[ -f "$dockercode_config" ]]; }
+
+cfg_get() {
+  # cfg_get <scope> <key> [name] — scope: global | container
+  local scope=$1 key=$2 name=${3:-}
+  if cfg_has_json; then
+    python3 - "$dockercode_config" "$scope" "$key" "$name" <<'PY'
+import json, sys
+path, scope, key, name = sys.argv[1:5]
+try:
+    with open(path) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+sec = data.get(scope, {})
+if scope == "container":
+    sec = sec.get(name, {})
+val = sec.get("limits", {}).get(key) if key in ("cpus", "memory", "pids") else sec.get(key)
+if val is not None:
+    print(str(val).lower() if isinstance(val, bool) else val)
+PY
+  fi
+}
+
+cfg_set() {
+  # cfg_set <scope> <key> <value> [name]
+  local scope=$1 key=$2 value=$3 name=${4:-}
+  mkdir -p -- "$(dirname -- "$dockercode_config")"
+  [[ -f "$dockercode_config" ]] || printf '{}\n' > "$dockercode_config"
+  python3 - "$dockercode_config" "$scope" "$key" "$value" "$name" <<'PY'
+import json, sys
+path, scope, key, value, name = sys.argv[1:6]
+try:
+    with open(path) as f:
+        data = json.load(f)
+except Exception:
+    data = {}
+sec = data.setdefault(scope, {})
+if scope == "container":
+    sec = sec.setdefault(name, {})
+if key in ("cpus", "memory", "pids"):
+    sec.setdefault("limits", {})[key] = value
+elif key == "mount_git":
+    sec[key] = (value == "true")
+else:
+    sec[key] = value
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+import os
+os.replace(tmp, path)
+PY
+}
+
+setting_get() {
+  # setting_get <key> [name] — precedence: per-container > global > empty
+  local key=$1 name=${2:-${CNAME:-}} v
+  if [[ -n "$name" ]]; then
+    v=$(cfg_get container "$key" "$name")
+    [[ -n "$v" ]] && { printf '%s' "$v"; return; }
+  fi
+  cfg_get global "$key"
 }
 
 profile_set() {
@@ -330,29 +414,45 @@ env_default() {
 }
 
 resolve_limits() {
-  # Call after CNAME and MODE are set. Explicit flags (--cpus/--memory/--pids)
-  # passed as arguments override the resolved base value, value by value.
-  local p base
-  if [[ -n "$CNAME" ]] && p=$(profile_get "container $CNAME" limit); [[ -n "$p" ]]; then
-    base=$p; LIMITS_SOURCE=profile
-  elif p=$(profile_get global limit); [[ -n "$p" ]]; then
-    base=$p; LIMITS_SOURCE=global
+  # Call after CNAME and MODE are set. Precedence:
+  #   CLI flags > saved per-container profile (legacy limits.conf or JSON) >
+  #   global profile > env vars > defaults ("unlimited").
+  local p j_cpus j_mem j_pids base
+  if [[ -n "$CNAME" ]] && p=$(profile_get "container $CNAME" limit) && [[ -n "$p" ]]; then
+    IFS=',' read -r LIMIT_CPUS LIMIT_MEMORY LIMIT_PIDS <<< "$p"
+    LIMITS_SOURCE=profile
+  elif p=$(profile_get global limit) && [[ -n "$p" ]]; then
+    IFS=',' read -r LIMIT_CPUS LIMIT_MEMORY LIMIT_PIDS <<< "$p"
+    LIMITS_SOURCE=global
   else
-    base="$(env_default DOCKERCODE_CPUS DOCKERCODE_SAFE_CPUS),$(env_default DOCKERCODE_MEMORY DOCKERCODE_SAFE_MEMORY),$(env_default DOCKERCODE_PIDS DOCKERCODE_SAFE_PIDS)"
-    LIMITS_SOURCE=env-or-default
+    # JSON config written by the interactive UI / dockercode config set
+    j_cpus=$(setting_get cpus); j_mem=$(setting_get memory); j_pids=$(setting_get pids)
+    if [[ -n "$j_cpus$j_mem$j_pids" ]]; then
+      [[ -n "$j_cpus" ]] && LIMIT_CPUS=$j_cpus
+      [[ -n "$j_mem" ]] && LIMIT_MEMORY=$j_mem
+      [[ -n "$j_pids" ]] && LIMIT_PIDS=$j_pids
+      LIMITS_SOURCE=config
+    else
+      base="$(env_default DOCKERCODE_CPUS DOCKERCODE_SAFE_CPUS),$(env_default DOCKERCODE_MEMORY DOCKERCODE_SAFE_MEMORY),$(env_default DOCKERCODE_PIDS DOCKERCODE_SAFE_PIDS)"
+      IFS=',' read -r LIMIT_CPUS LIMIT_MEMORY LIMIT_PIDS <<< "$base"
+      LIMITS_SOURCE=env-or-default
+    fi
   fi
-  IFS=',' read -r LIMIT_CPUS LIMIT_MEMORY LIMIT_PIDS <<< "$base"
+  while (( $# )); do
+    case $1 in
+      --cpus)   shift; LIMIT_CPUS=${1:?--cpus requires a value}; LIMITS_SOURCE=cli ;;
+      --memory) shift; LIMIT_MEMORY=${1:?--memory requires a value}; LIMITS_SOURCE=cli ;;
+      --pids)   shift; LIMIT_PIDS=${1:?--pids requires a value}; LIMITS_SOURCE=cli ;;
+      --no-limits) LIMIT_CPUS=unlimited LIMIT_MEMORY=unlimited LIMIT_PIDS=unlimited
+                   LIMITS_SOURCE=cli ;;
+      *) ;;
+    esac
+    shift || true
+  done
+  # validate + normalise (exits with an error on bad values)
   set_limit cpus "$LIMIT_CPUS"
   set_limit memory "$LIMIT_MEMORY"
   set_limit pids "$LIMIT_PIDS"
-  while (( $# )); do
-    case $1 in
-      --cpus)   set_limit cpus "${2:?--cpus requires a value}"; LIMITS_SOURCE=cli; shift 2 ;;
-      --memory) set_limit memory "${2:?--memory requires a value}"; LIMITS_SOURCE=cli; shift 2 ;;
-      --pids)   set_limit pids "${2:?--pids requires a value}"; LIMITS_SOURCE=cli; shift 2 ;;
-      *) shift ;;
-    esac
-  done
 }
 
 add_limit_args() {
@@ -423,6 +523,233 @@ print_limits() {
   printf 'CPU: %s | Memory: %s | PIDs: %s\n' "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS"
 }
 
+# ---- interactive TUI --------------------------------------------------------
+# Plain-bash arrow-key menus (no external deps). "dockercode" with no args
+# opens the start wizard; pickers fall back to numbered prompts when there is
+# no TTY, so scripts keep working non-interactively.
+
+ui_supported() { [[ -t 0 && -t 1 ]] && command -v tput >/dev/null 2>&1; }
+
+ui_restore() {
+  stty sane 2>/dev/null || true
+  printf '\n' >&2 2>/dev/null || true
+}
+
+# ui_menu <title> <default-index> <opt1> ... -> echoes the chosen option
+# Returns 130 on Esc / cancelled input. Falls back to prompt_choice off-TTY.
+ui_menu() {
+  local title=$1 def=$2; shift 2
+  local opts=("$@") max=${#opts[@]} sel cur i reply rc=0
+  if ! ui_supported; then
+    prompt_choice "$title" "$def" "${opts[@]}"
+    return
+  fi
+  sel=$def; (( sel >= 1 && sel <= max )) || sel=1
+  trap 'ui_restore' EXIT INT TERM
+  while :; do
+    clear 2>/dev/null || tput clear 2>/dev/null || true
+    printf '\n\033[1m%s\033[0m\n\n' "$title" >&2
+    i=0
+    for cur in "${opts[@]}"; do
+      ((i++)) || true
+      if (( i == sel )); then
+        printf '\033[1;36m > %s\033[0m\n' "$cur" >&2
+      else
+        printf '   %s\n' "$cur" >&2
+      fi
+    done
+    printf '\n\033[2mup/down or 1-%d to move, Enter to select, Esc to cancel\033[0m' "$max" >&2
+    reply=""
+    IFS= read -rsn1 reply || { rc=130; break; }
+    if [[ $reply == $'\e' ]]; then
+      IFS= read -rsn2 -t 0.05 reply || true
+      case $reply in
+        '[A') ((sel > 1)) && ((sel--)) ;;
+        '[B') ((sel < max)) && ((sel++)) ;;
+        *)    rc=130; break ;;
+      esac
+    elif [[ $reply =~ ^[1-9]$ ]] && (( reply <= max )); then
+      sel=$reply
+      break
+    elif [[ -z $reply ]]; then
+      break
+    fi
+  done
+  ui_restore
+  trap - EXIT INT TERM
+  (( rc == 0 )) || return $rc
+  printf '%s' "${opts[sel-1]}"
+}
+
+ui_confirm() {
+  # ui_confirm <question> [yes|no default] -> rc 0 = yes, 1 = no, 130 = cancel
+  local q=$1 d=${2:-no} reply
+  if [[ $d == yes ]]; then
+    reply=$(ui_menu "$q" 1 "Yes" "No") || return $?
+  else
+    reply=$(ui_menu "$q" 2 "Yes" "No") || return $?
+  fi
+  [[ $reply == Yes ]]
+}
+
+limits_picker() {
+  # Sets LIMIT_CPUS / LIMIT_MEMORY / LIMIT_PIDS via interactive menus.
+  local total_cores mem_g cpu_reply mem_reply pid_reply mg
+  total_cores=$(nproc 2>/dev/null || echo 4)
+  mem_g=$(awk '/MemTotal/ {print int($2/1024/1024)}' /proc/meminfo 2>/dev/null || echo 8)
+
+  cpu_reply=$(ui_menu 'CPU limit' 1 \
+    "Unlimited" "Quarter (0.25)" "Half (0.5)" "1" "2" "4" "$total_cores") || return 130
+  case $cpu_reply in
+    Unlimited*) LIMIT_CPUS=unlimited ;;
+    Quarter*)   LIMIT_CPUS=0.25 ;;
+    Half*)      LIMIT_CPUS=0.5 ;;
+    *)          LIMIT_CPUS=$cpu_reply ;;
+  esac
+
+  local mem_opts=(Unlimited)
+  for mg in 1 2 4 8 16 32 64; do
+    [[ $mg -le $mem_g ]] && mem_opts+=("${mg}g")
+  done
+  mem_reply=$(ui_menu 'Memory limit' 1 "${mem_opts[@]}") || return 130
+  [[ $mem_reply == Unlimited* ]] && LIMIT_MEMORY=unlimited || LIMIT_MEMORY=$mem_reply
+
+  pid_reply=$(ui_menu 'Process (PID) limit' 1 \
+    "Unlimited" "128" "256" "512" "1024") || return 130
+  [[ $pid_reply == Unlimited* ]] && LIMIT_PIDS=unlimited || LIMIT_PIDS=$pid_reply
+
+  set_limit cpus "$LIMIT_CPUS"
+  set_limit memory "$LIMIT_MEMORY"
+  set_limit pids "$LIMIT_PIDS"
+  LIMITS_SOURCE=wizard
+}
+
+limits_wizard() { limits_picker; }
+
+mount_git_choice() {
+  local reply
+  reply=$(ui_menu 'Mount host git into the container? (read-only bind of git + libs)' 2 \
+    "Yes — agent gets host git" "No") || return 130
+  [[ $reply == Yes* ]] && MOUNT_GIT=1 || MOUNT_GIT=0
+}
+
+start_flow() {
+  # Interactive "create container" flow used by bare `dockercode`.
+  local action mode_reply saved
+  resolve_container 1 || true
+  CNAME=${CNAME:-$(auto_name)}
+  MODE=$([[ ${SAFE:-false} == true ]] && echo safe || echo normal)
+  saved=$(get_saved_mode "$CNAME" 2>/dev/null || true)
+
+  if [[ -n "$saved" ]] && container_exists "$CNAME"; then
+    if [[ "$saved" == safe ]]; then
+      action=$(ui_menu "Container $CNAME exists (safe mode)" 1 \
+        "Resume it" "Recreate fresh (same mode)" "Cancel") || return 130
+    else
+      action=$(ui_menu "Container $CNAME exists (normal mode)" 1 \
+        "Resume it" "Switch to SAFE mode (recreate)" "Recreate fresh (same mode)" "Cancel") || return 130
+    fi
+    case $action in
+      Cancel*) printf 'Nothing to do.\n' >&2; return 0 ;;
+      "Resume it") exec docker attach "$CNAME" ;;
+      "Switch to SAFE mode (recreate)") SAFE=true ;;
+      "Recreate fresh (same mode)")
+        [[ "$saved" == safe ]] && SAFE=true ;;
+    esac
+    docker rm -f "$CNAME" >/dev/null 2>&1 || true
+    MODE=$([[ $SAFE == true ]] && echo safe || echo normal)
+    mount_git_choice || return 130
+    resolve_limits
+    print_summary
+    ui_confirm 'Start the container?' yes || return 130
+    cmd_start_exec
+  else
+    local gcfg
+    gcfg=$(setting_get mount_git); [[ $gcfg == true ]] && MOUNT_GIT=1
+    mode_reply=$(ui_menu 'Startup mode' 2 \
+      "Normal — full-stack dev, network access" \
+      "Safe — confidential, no network, local model only") || return 130
+    [[ $mode_reply == Safe* ]] && SAFE=true
+    MODE=$([[ $SAFE == true ]] && echo safe || echo normal)
+
+    mount_git_choice || return 130
+
+    local name_reply
+    name_reply=$(ui_menu 'Container name' 1 \
+      "Auto: $CNAME" "Custom name...") || return 130
+    if [[ $name_reply == Custom* ]]; then
+      ui_restore
+      printf 'Container name [%s]: ' "$CNAME" >&2
+      local custom
+      if ! IFS= read -r custom; then return 130; fi
+      if [[ -n "$custom" ]]; then
+        custom=$(sanitize_name "$custom")
+        if [[ -n "$custom" ]]; then
+          CNAME=$custom; DOCKERCODE_NAME=$custom
+        else
+          printf 'Invalid name, keeping auto.\n' >&2
+        fi
+      fi
+    fi
+
+    resolve_limits
+    local lim_reply
+    lim_reply=$(ui_menu 'Resource limits' 1 \
+      "Use defaults (CPU=$LIMIT_CPUS Memory=$LIMIT_MEMORY PIDs=$LIMIT_PIDS)" \
+      "Configure interactively...") || return 130
+    if [[ $lim_reply == Configure* ]]; then
+      limits_picker || return 130
+    fi
+
+    print_summary
+    ui_confirm 'Start the container?' yes || return 130
+    cmd_start_exec
+  fi
+}
+
+print_summary() {
+  printf '\nSummary:\n' >&2
+  printf '  Project:   %s\n' "$project"
+  printf '  Container: %s\n' "$CNAME"
+  printf '  Mode:      %s\n' "$([[ $SAFE == true ]] && echo 'safe (no network, unprivileged)' || echo normal)"
+  printf '  Git mount: %s\n' "$([[ ${MOUNT_GIT:-0} == 1 ]] && echo yes || echo no)"
+  printf '  Limits (%s): CPU=%s Memory=%s PIDs=%s\n' \
+    "$LIMITS_SOURCE" "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS" >&2
+  printf '\n' >&2
+}
+
+cmd_start_exec() {
+  init_project
+  if [[ "$SAFE" == true ]]; then
+    run_safe
+  else
+    run_normal
+  fi
+}
+
+git_host_paths() {
+  # Prints host paths required for a working git binary, one per line.
+  local bin so libs
+  bin=$(command -v git 2>/dev/null) || return 1
+  printf '%s\n' "$bin"
+  while read -r so; do
+    [[ -n "$so" && "$so" != "not" ]] && printf '%s\n' "$so"
+  done < <(ldd "$bin" 2>/dev/null | awk '/=>/ {print $3}')
+  for libs in /usr/lib/git-core /usr/libexec/git-core; do
+    [[ -d "$libs" ]] && printf '%s\n' "$libs"
+  done
+}
+
+add_git_mounts() {
+  # Read-only bind mounts of host git + its shared libraries, plus PATH hook.
+  local p target
+  while IFS= read -r p; do
+    [[ -e "$p" ]] || continue
+    add_bind "$p" "/opt/host-git$p" readonly
+  done < <(git_host_paths)
+  args+=(--env "PATH=/opt/host-git/usr/bin:/opt/host-git/usr/local/bin:/opt/host-git/usr/lib/git-core:/opt/host-git/usr/libexec/git-core:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+}
+
 # ---- docker run argument builders -----------------------------------------
 
 add_bind() {
@@ -436,6 +763,7 @@ common_run_args() {
     -i
     --label "com.dockercode.project=$project"
     --label "com.dockercode.mode=$MODE"
+    --label "com.dockercode.git-mount=${MOUNT_GIT:-0}"
     --label "com.dockercode.limits=$LIMIT_CPUS,$LIMIT_MEMORY,$LIMIT_PIDS"
   )
   if [[ -t 0 && -t 1 ]]; then
@@ -494,6 +822,10 @@ run_normal() {
     args+=(--env MOONSHOT_API_KEY)
   fi
 
+  if [[ ${MOUNT_GIT:-0} == 1 ]]; then
+    add_git_mounts || printf 'Warning: host git not found, skipping --mount-git.\n' >&2
+  fi
+
   docker run "${args[@]}" "$image" "$@"
 }
 
@@ -538,39 +870,44 @@ run_safe() {
 
   args+=(--env "LEMONADE_MODEL_ID=${LEMONADE_MODEL_ID:-Qwen3.8-Flash-Next-GGUF}")
 
+  if [[ ${MOUNT_GIT:-0} == 1 ]]; then
+    # Safe mode strips all capabilities and runs unprivileged; a host git bind
+    # (glibc mismatch risk) is refused to keep the container self-contained.
+    printf 'Note: --mount-git is ignored in safe mode (git stays purged from the image).\n' >&2
+  fi
+
   docker run "${args[@]}" "$safe_image" "$@"
 }
 
 # ---- subcommands ----------------------------------------------------------
 
 cmd_start() {
-  local passthrough=() limit_cli=() interactive=false arg
+  local passthrough=() limit_cli=() arg
   while (( $# )); do
     case $1 in
       --safe) SAFE=true; shift ;;
       --name) CNAME_OVERRIDE=${2:?--name requires a value}; DOCKERCODE_NAME=$CNAME_OVERRIDE; shift 2 ;;
-      --limits) interactive=true; shift ;;
-      --cpus|--memory|--pids)
-        [[ -n ${2:-} ]] || { printf '%s requires a value\n' "$1" >&2; exit 2; }
-        limit_cli+=("$1" "$2"); shift 2 ;;
+      --mount-git) MOUNT_GIT=1; shift ;;
+      --no-mount-git) MOUNT_GIT=0; shift ;;
+      --limits) shift ;; # accepted for compatibility; limits come from flags/profile
+      --cpus|--memory|--pids|--no-limits)
+        if [[ $1 == --no-limits ]]; then
+          limit_cli+=("$1"); shift
+        else
+          [[ -n ${2:-} ]] || { printf '%s requires a value\n' "$1" >&2; exit 2; }
+          limit_cli+=("$1" "$2"); shift 2
+        fi ;;
       --) shift; passthrough=("$@"); break ;;
       *) passthrough+=("$1"); shift ;;
     esac
   done
   init_project
   resolve_container 1 || true
-  if [[ "$interactive" == true ]]; then
-    # wizard picks become the base; explicit CLI flags still override them
-    limits_wizard
-    local w_cpus=$LIMIT_CPUS w_memory=$LIMIT_MEMORY w_pids=$LIMIT_PIDS
-    resolve_limits ${limit_cli[@]+"${limit_cli[@]}"}
-    if (( ${#limit_cli[@]} == 0 )); then
-      LIMIT_CPUS=$w_cpus LIMIT_MEMORY=$w_memory LIMIT_PIDS=$w_pids
-      LIMITS_SOURCE=wizard
-    fi
-  else
-    resolve_limits ${limit_cli[@]+"${limit_cli[@]}"}
-  fi
+  MODE=$([[ "$SAFE" == true ]] && echo safe || echo normal)
+  # per-container config.json defaults (if any) apply before CLI flags
+  local cfg_git
+  cfg_git=$(setting_get mount_git); [[ $cfg_git == true && $MOUNT_GIT == 0 ]] && MOUNT_GIT=1
+  resolve_limits "${limit_cli[@]+"${limit_cli[@]}"}"
   printf 'Resource limits (%s): CPU=%s Memory=%s PIDs=%s\n' \
     "$LIMITS_SOURCE" "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS" >&2
   if [[ "$SAFE" == true ]]; then
@@ -668,45 +1005,86 @@ cmd_config() {
       resolve_limits
       printf 'Project:   %s\n' "$project"
       printf 'Container: %s (mode: %s)\n' "$CNAME" "${CMODE:-$MODE}"
-      printf 'Limits file: %s\n' "$limits_conf"
+      printf 'Config file: %s\n' "$dockercode_config"
+      printf 'Limits file (legacy): %s\n' "$limits_conf"
       printf 'Effective limits (%s): CPU=%s Memory=%s PIDs=%s\n' \
         "$LIMITS_SOURCE" "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS"
+      printf 'Git mount default: %s\n' "$([[ ${MOUNT_GIT:-0} == 1 ]] && echo yes || echo no)"
+      if [[ -f "$dockercode_config" ]]; then
+        printf '\nSaved config:\n'
+        sed 's/^/  /' -- "$dockercode_config"
+      fi
       if [[ -f "$limits_conf" ]]; then
-        printf '\nSaved profiles:\n'
+        printf '\nLegacy limits profiles:\n'
         sed 's/^/  /' -- "$limits_conf"
       fi
       ;;
     set)
       MODE=${MODE:-normal}
-      local target=global
-      local cli=()
+      local target=global tname=""
+      local cli=() git_set="" mode_set=""
       while (( $# )); do
         case $1 in
           --global) target=global; shift ;;
-          --container) target="container ${2:?--container requires a name}"; shift 2 ;;
+          --container) tname=${2:?--container requires a name}; target="container"; CNAME=$tname; shift 2 ;;
           --cpus|--memory|--pids) cli+=("$1" "${2:?$1 requires a value}"); shift 2 ;;
+          --git-mount) git_set=${2:?--git-mount requires true|false}
+            [[ $git_set == true || $git_set == false ]] || { printf '--git-mount must be true or false\n' >&2; exit 2; }
+            shift 2 ;;
+          --mode) mode_set=${2:?--mode requires normal|safe}
+            [[ $mode_set == normal || $mode_set == safe ]] || { printf '--mode must be normal or safe\n' >&2; exit 2; }
+            shift 2 ;;
           *) printf 'Unknown option for config set: %s\n' "$1" >&2; exit 2 ;;
         esac
       done
-      if (( ${#cli[@]} )); then
-        resolve_limits "${cli[@]}"
+      if (( ${#cli[@]} )) || [[ -n "$git_set" ]] || [[ -n "$mode_set" ]]; then
+        # non-interactive: apply only what was given
+        if (( ${#cli[@]} )); then
+          resolve_limits "${cli[@]}"
+          if [[ $target == container ]]; then
+            cfg_set container cpus "$LIMIT_CPUS" "$tname"
+            cfg_set container memory "$LIMIT_MEMORY" "$tname"
+            cfg_set container pids "$LIMIT_PIDS" "$tname"
+          else
+            profile_set global limit "$LIMIT_CPUS,$LIMIT_MEMORY,$LIMIT_PIDS"
+          fi
+        fi
+        [[ -n "$git_set" ]] && cfg_set "$target" mount_git "$git_set" "$tname"
+        [[ -n "$mode_set" ]] && cfg_set "$target" mode "$mode_set" "$tname"
+        printf 'Saved configuration for [%s%s] in %s\n' \
+          "$target" "${tname:+ $tname}" "$dockercode_config" >&2
       else
-        limits_wizard
+        # interactive wizard: mode, git mount, limits
+        local m g
+        m=$(ui_menu 'Default startup mode' 2 \
+          "Normal — full-stack dev, network access" \
+          "Safe — confidential, no network, local model only") || exit 130
+        g=$(ui_menu 'Mount host git by default?' 2 \
+          "Yes — agent gets host git" "No") || exit 130
+        limits_picker || exit 130
+        [[ $target == container ]] || profile_get >/dev/null 2>&1 || true
+        if [[ $target == container ]]; then
+          cfg_set container mode "$([[ $m == Safe* ]] && echo safe || echo normal)" "$tname"
+          cfg_set container mount_git "$([[ $g == Yes* ]] && echo true || echo false)" "$tname"
+          cfg_set container cpus "$LIMIT_CPUS" "$tname"
+          cfg_set container memory "$LIMIT_MEMORY" "$tname"
+          cfg_set container pids "$LIMIT_PIDS" "$tname"
+        else
+          cfg_set global mode "$([[ $m == Safe* ]] && echo safe || echo normal)"
+          cfg_set global mount_git "$([[ $g == Yes* ]] && echo true || echo false)"
+          profile_set global limit "$LIMIT_CPUS,$LIMIT_MEMORY,$LIMIT_PIDS"
+        fi
+        printf 'Saved defaults to [%s%s] in %s\n' \
+          "$target" "${tname:+ $tname}" "$dockercode_config" >&2
       fi
-      if [[ $target == container* ]]; then
-        profile_set "$target" limit "$LIMIT_CPUS,$LIMIT_MEMORY,$LIMIT_PIDS"
-      else
-        profile_set global limit "$LIMIT_CPUS,$LIMIT_MEMORY,$LIMIT_PIDS"
-      fi
-      printf 'Saved limits to [%s] in %s: CPU=%s Memory=%s PIDs=%s\n' \
-        "${target#container }" "$limits_conf" "$LIMIT_CPUS" "$LIMIT_MEMORY" "$LIMIT_PIDS" >&2
       if [[ $target != global ]]; then
         printf 'Note: applies the next time container "%s" is created (clean + start).\n' \
-          "${target#container }" >&2
+          "$tname" >&2
       fi
       ;;
     *)
-      printf 'Usage: dockercode config [show|set [--global|--container NAME] [--cpus N --memory S --pids N]]\n' >&2
+      printf 'Usage: dockercode config [show|set [--global|--container NAME] [--cpus N --memory S --pids N | --git-mount true|false | --mode normal|safe]]\n' >&2
+      printf '       dockercode config set            # interactive defaults wizard\n' >&2
       exit 2
       ;;
   esac
@@ -739,6 +1117,13 @@ cmd_clean() {
 # ---- main -----------------------------------------------------------------
 
 SAFE=${SAFE:-false}
+if [[ $# == 0 ]]; then
+  # bare "dockercode": interactive start wizard (falls back to numbered
+  # prompts when stdin/stdout is not a TTY)
+  start_flow
+  exit $?
+fi
+
 case ${1:-} in
   -h|--help|help) usage; exit 0 ;;
 esac
@@ -763,10 +1148,9 @@ case "$sub" in
   logs) cmd_logs "$@" ;;
   stop) cmd_stop "$@" ;;
   clean) cmd_clean "$@" ;;
-  -*) usage; exit 2 ;;
   *)
-    # legacy behaviour: treat unknown leading flags as pass-through args
     if [[ "$sub" == -* ]]; then
+      # legacy behaviour: leading flags are treated as start options/args
       cmd_start "$sub" "$@"
     else
       printf 'Unknown command: %s\n' "$sub" >&2
