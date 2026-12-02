@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(pwd -P)
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+template_dir=${OPENCODE_DOCKER_TEMPLATE_DIR:-$config_home/oc-docker/templates}
+image=${OPENCODE_DOCKER_IMAGE:-opencode-dev:1.0.0}
+
+exists() {
+  [[ -e "$1" || -L "$1" ]]
+}
+
+require_file() {
+  if [[ ! -f "$1" || ! -r "$1" ]]; then
+    printf 'Required file is missing or unreadable: %s\n' "$1" >&2
+    return 1
+  fi
+}
+
+copy_project_file() (
+  local name=$1 mode=$2 target="$project/$1" temporary
+  if exists "$target"; then
+    return
+  fi
+  local source=${3:-$template_dir/$name}
+  require_file "$source"
+  temporary=$(mktemp "$project/.oc-docker.XXXXXX")
+  trap 'rm -f -- "$temporary"' EXIT
+  install -m "$mode" -- "$source" "$temporary"
+  if ln -T -- "$temporary" "$target" 2>/dev/null; then
+    printf 'Created %s\n' "$target" >&2
+  elif ! exists "$target"; then
+    printf 'Could not create %s\n' "$target" >&2
+    return 1
+  fi
+)
+
+update_gitignore() (
+  local source="$template_dir/git/.gitignore"
+  local target="$project/.gitignore" checksum marker
+
+  require_file "$source"
+
+  if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
+    printf 'Gitignore must be a regular file: %s\n' "$target" >&2
+    return 1
+  fi
+
+  checksum=$(sha256sum -- "$source")
+  marker="# oc-docker template ${checksum%% *}"
+
+  (
+    flock 9
+
+    if ! grep -Fxq -- "$marker" "$target"; then
+      printf '\n%s\n' "$marker" >&9
+      cat -- "$source" >&9
+      printf '\n' >&9
+    fi
+  ) 9>> "$target"
+)
+
+init_project() {
+  local path has_config=false
+  copy_project_file Dockerfile 644 "$template_dir/docker/Dockerfile"
+  copy_project_file .dockerignore 644 "$template_dir/docker/.dockerignore"
+  update_gitignore
+  for path in opencode.json opencode.jsonc .opencode/opencode.json .opencode/opencode.jsonc; do
+    if exists "$project/$path"; then
+      has_config=true
+      break
+    fi
+  done
+  if [[ "$has_config" == false ]]; then
+    copy_project_file opencode.jsonc 600 "$template_dir/opencode/opencode.jsonc"
+  fi
+  if [[ -d "$template_dir/opencode/skills" ]]; then
+    if [[ -L "$project/.opencode" || -L "$project/.opencode/skills" ]]; then
+      printf "Skills destination must be a regular directory.\n" >&2
+      return 1
+    fi
+    mkdir -p -- "$project/.opencode/skills"
+    cp -R --no-clobber -- "$template_dir/opencode/skills/." "$project/.opencode/skills/"
+  fi
+}
+
+if [[ ${1:-} == --init ]]; then
+  if (( $# != 1 )); then
+    printf 'Usage: oc-docker --init\n' >&2
+    exit 2
+  fi
+  init_project
+  exit
+fi
+
+require_file "$template_dir/opencode/cli.json"
+cli_file="$(cd -- "$template_dir/opencode" && pwd -P)/cli.json"
+
+args=(
+  --name "${OPENCODE_DOCKER_NAME:-opencode-project}"
+  -i
+  --cap-drop=ALL
+  --security-opt=no-new-privileges
+)
+if [[ -t 0 && -t 1 ]]; then
+  args+=(-t)
+fi
+
+case ${OPENCODE_DOCKER_NETWORK:-bridge} in
+  bridge)
+    args+=(--add-host=host.docker.internal:host-gateway)
+    default_url=http://host.docker.internal:13305/v1
+    ;;
+  desktop)
+    default_url=http://host.docker.internal:13305/v1
+    ;;
+  host)
+    args+=(--network=host)
+    default_url=http://127.0.0.1:13305/v1
+    ;;
+  *)
+    printf 'OPENCODE_DOCKER_NETWORK must be bridge, desktop, or host.\n' >&2
+    exit 1
+    ;;
+esac
+
+# Docker parses --mount as CSV. Quote the source field for paths containing commas.
+add_bind() {
+  local source=${1//\"/\"\"}
+  args+=(--mount "type=bind,\"source=$source\",target=$2${3:+,$3}")
+}
+
+project_key=$(printf '%s' "$project" | sha256sum)
+state_dir="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-docker/projects/${project_key%% *}"
+(umask 077; mkdir -p -- "$state_dir")
+state_dir=$(cd -- "$state_dir" && pwd -P)
+
+add_bind "$project" /workspace
+add_bind "$state_dir" /home/node/.local/share/opencode
+add_bind "$cli_file" /opt/opencode-defaults/cli.json readonly
+
+if [[ -d "$template_dir/opencode/themes" ]]; then
+  themes_dir=$(cd -- "$template_dir/opencode/themes" && pwd -P)
+  add_bind "$themes_dir" /opt/opencode-defaults/themes readonly
+fi
+
+args+=(
+  --env "LEMONADE_BASE_URL=${LEMONADE_BASE_URL:-$default_url}"
+  --env "LEMONADE_MODEL_ID=${LEMONADE_MODEL_ID:-Qwen3.8-Flash-Next-GGUF}"
+)
+if [[ ${OPENCODE_DOCKER_PASS_MOONSHOT:-0} == 1 ]]; then
+  : "${MOONSHOT_API_KEY:?Export MOONSHOT_API_KEY before starting the container}"
+  args+=(--env MOONSHOT_API_KEY)
+fi
+
+init_project
+exec docker run "${args[@]}" "$image" "$@"

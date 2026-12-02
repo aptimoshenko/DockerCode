@@ -1,0 +1,26 @@
+# Local OpenCode configuration, skills and themes
+/.opencode/
+/opencode.json
+/opencode.jsonc
+/cli.json
+
+# Local Docker environment
+/.dockerignore
+/docker/
+/.docker/
+/docker-entrypoint.sh
+/compose.yml
+/compose.yaml
+/compose.override.yml
+/compose.override.yaml
+/docker-compose.yml
+/docker-compose.yaml
+/docker-compose.override.yml
+/docker-compose.override.yaml
+
+# Temporary initialization files
+/.oc-docker.*
+
+# Keep the project environment recipe and shared ignore rules
+!/Dockerfile
+!/.gitignore

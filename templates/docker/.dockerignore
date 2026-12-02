@@ -1,0 +1,2 @@
+# The project is mounted at runtime. Allowlist specific files if adding COPY.
+**
