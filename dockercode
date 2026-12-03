@@ -19,7 +19,12 @@ fi
 image=${DOCKERCODE_IMAGE:-${OPENCODE_DOCKER_IMAGE:-opencode-dev:2.0.0}}
 safe_image=${DOCKERCODE_SAFE_IMAGE:-${OPENCODE_DOCKER_SAFE_IMAGE:-opencode-safe-agent-dev:2.0.0}}
 safe_config_file=${DOCKERCODE_SAFE_CONFIG:-$template_dir/opencode/safe-opencode.json}
-lemonade_socket=${LEMONADE_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/dockercode-lemonade.sock}
+# Default relay socket lives in /tmp, NOT $XDG_RUNTIME_DIR: /run/user/<uid> is
+# mode 0700 and owned by the user, so the Docker daemon (root, own namespace)
+# cannot traverse it — a bind mount of a socket there fails with
+# "bind source path does not exist". Override with LEMONADE_SOCKET if you know
+# your runtime dir is accessible to the daemon.
+lemonade_socket=${LEMONADE_SOCKET:-/tmp/dockercode-lemonade.sock}
 
 project=$(pwd -P)
 
@@ -886,11 +891,24 @@ run_safe() {
   # is rw: opencode connects through it and socat must be able to unlink /
   # re-create it on the host side; a ro bind can break that.
   if [[ -S "$lemonade_socket" ]]; then
+    # The socket existing is not enough: the Docker daemon must be able to
+    # traverse every parent directory (it runs as root in its own mount
+    # namespace; user-private dirs like $XDG_RUNTIME_DIR are invisible to it).
+    local sock_dir
+    sock_dir=$(dirname -- "$lemonade_socket")
+    if ! docker run --rm --network none -v "$sock_dir:/_probe:ro" \
+         "$safe_image" test -e "/$(basename -- "$lemonade_socket")" \
+         >/dev/null 2>&1; then
+      printf 'Warning: the Docker daemon cannot access %s (likely a private dir such as $XDG_RUNTIME_DIR).\n' "$lemonade_socket" >&2
+      printf 'Move the relay socket to /tmp and point LEMONADE_SOCKET at it, e.g.:\n' >&2
+      printf '  export LEMONADE_SOCKET=/tmp/dockercode-lemonade.sock\n' >&2
+      return 1
+    fi
     add_bind "$lemonade_socket" /run/lemonade.sock
   else
     printf 'Warning: %s not found; the agent will have no model endpoint.\n' "$lemonade_socket" >&2
-    printf 'Start the relay first, e.g.:\n' >&2
-    printf '  socat UNIX-LISTEN:"%s",fork,reuseaddr,unlink-early,mode=600 TCP:127.0.0.1:13305 &\n' "$lemonade_socket" >&2
+    printf 'Start the relay first (nohup so it survives the shell exiting):\n' >&2
+    printf '  nohup socat UNIX-LISTEN:"%s",fork,reuseaddr,mode=600 TCP:127.0.0.1:13305 >/tmp/dockercode-relay.log 2>&1 & disown\n' "$lemonade_socket" >&2
   fi
 
   # Fail fast on missing bind sources instead of a cryptic daemon error.

@@ -57,9 +57,13 @@ dockercode shell          # bash внутри контейнера (от пол�
 Конфиденциальный проект с локальной моделью:
 
 ```bash
-# 1. Релей модели на хосте (в фоне или systemd-юнитом)
-socat UNIX-LISTEN:"${XDG_RUNTIME_DIR:-/tmp}/dockercode-lemonade.sock",fork,reuseaddr,unlink-early,mode=600 \
-      TCP:127.0.0.1:13305 &
+# 1. Релей модели на хосте (в фоне или systemd-юнитом).
+#    ВАЖНО: сокет должен лежать в каталоге, доступном демону Docker (например
+#    /tmp). $XDG_RUNTIME_DIR (/run/user/<uid>) не подходит: он mode 0700 и
+#    скрыт от daemon'а, bind-mount оттуда падает с "bind source path does not
+#    exist". nohup + disown — чтобы релей пережил закрытие терминала.
+nohup socat UNIX-LISTEN:/tmp/dockercode-lemonade.sock,fork,reuseaddr,mode=600 \
+      TCP:127.0.0.1:13305 >/tmp/dockercode-relay.log 2>&1 & disown
 
 # 2. Запуск в safe-mode
 cd ~/projects/secret-app
@@ -252,7 +256,7 @@ dockercode stop && dockercode clean   # полный цикл перед пер�
 | `DOCKERCODE_SAFE_MEMORY` | `8g` | Лимит RAM в safe-mode |
 | `DOCKERCODE_SAFE_PIDS` | `512` | Лимит процессов в safe-mode |
 | `DOCKERCODE_SAFE_CONFIG` | шаблон `safe-opencode.json` | Путь к системному safe-конфигу |
-| `LEMONADE_SOCKET` | `$XDG_RUNTIME_DIR/dockercode-lemonade.sock` | Путь хостового сокета релея |
+| `LEMONADE_SOCKET` | `/tmp/dockercode-lemonade.sock` | Путь хостового сокета релея (должен быть доступен демону Docker — не `$XDG_RUNTIME_DIR`) |
 | `LEMONADE_BASE_URL` | зависит от сети | Адрес модели (обычный режим) |
 | `LEMONADE_MODEL_ID` | `Qwen3.8-Flash-Next-GGUF` | Id модели |
 | `DOCKERCODE_PASS_MOONSHOT=1` | выкл | Передать `MOONSHOT_API_KEY` (обычный режим) |
