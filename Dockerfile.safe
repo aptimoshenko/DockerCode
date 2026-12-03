@@ -22,9 +22,9 @@ RUN apt-get update \
 
 # Unprivileged user for the agent; deliberately NOT a member of the `node`
 # group so it cannot write to node-owned files (e.g. global npm packages).
-RUN groupadd --system --gid 1001 agent \
+RUN groupadd --system --gid 1001 agent 2>/dev/null || true \
     && useradd --system --uid 1001 --gid 1001 \
-        --home-dir /home/agent --shell /bin/bash --no-create-home agent \
+        --home-dir /home/agent --shell /bin/bash --no-create-home agent 2>/dev/null || true \
     && install -d -m 0755 -o agent -g agent /home/agent \
     && install -d -m 0700 -o agent -g agent \
         /home/agent/.config /home/agent/.local/share \
