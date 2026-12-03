@@ -271,7 +271,10 @@ init_project() {
       return 1
     fi
     mkdir -p -- "$project/.opencode/skills"
-    cp -R --no-clobber -- "$template_dir/opencode/skills/." "$project/.opencode/skills/"
+    # --update=none == old "cp -n" (skip existing files) without the
+    # coreutils >=9.6 deprecation warning about -n's behavior.
+    cp -R --update=none -- "$template_dir/opencode/skills/." "$project/.opencode/skills/" \
+      || cp -R --no-clobber -- "$template_dir/opencode/skills/." "$project/.opencode/skills/"
   fi
 }
 
@@ -873,7 +876,9 @@ run_safe() {
   add_bind "$safe_cfg" /etc/opencode/opencode.json readonly
 
   # Model access via host unix socket relay (see README). With --network none
-  # there is no route to the host, so the socket is the only channel.
+  # there is no route to the host, so the socket is the only channel. The bind
+  # is only added when the socket exists; otherwise docker run would fail with
+  # "bind source path does not exist".
   if [[ -S "$lemonade_socket" ]]; then
     add_bind "$lemonade_socket" /run/lemonade.sock
   else
@@ -881,6 +886,19 @@ run_safe() {
     printf 'Start the relay first, e.g.:\n' >&2
     printf '  socat UNIX-LISTEN:"%s",fork,reuseaddr,unlink-early,mode=600 TCP:127.0.0.1:13305 &\n' "$lemonade_socket" >&2
   fi
+
+  # Fail fast on missing bind sources instead of a cryptic daemon error.
+  local a src
+  for a in "${args[@]}"; do
+    [[ $a == type=bind,* ]] || continue
+    src=${a#*source=}
+    src=${src%%,*}
+    src=${src//\"/}
+    if [[ ! -e $src ]]; then
+      printf 'Bind source does not exist: %s\n' "$src" >&2
+      return 1
+    fi
+  done
 
   args+=(--env "LEMONADE_MODEL_ID=${LEMONADE_MODEL_ID:-Qwen3.8-Flash-Next-GGUF}")
 
