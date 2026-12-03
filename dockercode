@@ -271,10 +271,16 @@ init_project() {
       return 1
     fi
     mkdir -p -- "$project/.opencode/skills"
-    # --update=none == old "cp -n" (skip existing files) without the
-    # coreutils >=9.6 deprecation warning about -n's behavior.
-    cp -R --update=none -- "$template_dir/opencode/skills/." "$project/.opencode/skills/" \
-      || cp -R --no-clobber -- "$template_dir/opencode/skills/." "$project/.opencode/skills/"
+    # Skip existing files without warnings: coreutils >=9.6 deprecated -n
+    # (prints "behavior of -n is non-portable") in favor of --update=none,
+    # but older cp lacks --update=none entirely (and some --help texts are
+    # misleading), so probe it functionally; fall back to -Rn silently.
+    if cp -r --update=none -- "$template_dir/opencode/skills/." \
+         "$project/.opencode/skills/" 2>/dev/null; then
+      :
+    else
+      cp -Rn -- "$template_dir/opencode/skills/." "$project/.opencode/skills/"
+    fi
   fi
 }
 
@@ -877,8 +883,8 @@ run_safe() {
 
   # Model access via host unix socket relay (see README). With --network none
   # there is no route to the host, so the socket is the only channel. The bind
-  # is only added when the socket exists; otherwise docker run would fail with
-  # "bind source path does not exist".
+  # is rw: opencode connects through it and socat must be able to unlink /
+  # re-create it on the host side; a ro bind can break that.
   if [[ -S "$lemonade_socket" ]]; then
     add_bind "$lemonade_socket" /run/lemonade.sock
   else
