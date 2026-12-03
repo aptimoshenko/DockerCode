@@ -1116,6 +1116,42 @@ cmd_clean() {
 
 # ---- main -----------------------------------------------------------------
 
+# Levenshtein distance, used to suggest a close match for mistyped commands.
+levenshtein() {
+  local -a prev curr
+  local s=$1 t=$2 i j tmp cost
+  local -a ts
+  for (( j = 0; j < ${#t}; j++ )); do ts[j]=${t:j:1}; done
+  for (( i = 0; i <= ${#s}; i++ )); do prev[i]=$i; done
+  for (( j = 1; j <= ${#t}; j++ )); do
+    curr=(); curr[0]=$j
+    for (( i = 1; i <= ${#s}; i++ )); do
+      if [[ ${s:i-1:1} == "${ts[j-1]}" ]]; then cost=0; else cost=1; fi
+      tmp=$(( prev[i] + 1 ))
+      (( curr[i-1] + 1 < tmp )) && tmp=$(( curr[i-1] + 1 ))
+      (( prev[i-1] + cost < tmp )) && tmp=$(( prev[i-1] + cost ))
+      curr[i]=$tmp
+    done
+    prev=("${curr[@]}")
+  done
+  printf '%s' "${prev[${#s}]}"
+}
+
+# Print "Did you mean ...?" for the closest known command, if any.
+suggest_command() {
+  local sub=$1 suggestion="" best_dist=3 c d
+  for c in start shell install upgrade config status logs stop clean help; do
+    d=$(levenshtein "$sub" "$c")
+    if (( d <= 2 && d < best_dist )); then
+      best_dist=$d
+      suggestion=$c
+    fi
+  done
+  if [[ -n "$suggestion" ]]; then
+    printf "Did you mean '%s'? Try: dockercode %s\n" "$suggestion" "$suggestion" >&2
+  fi
+}
+
 SAFE=${SAFE:-false}
 if [[ $# == 0 ]]; then
   # bare "dockercode": interactive start wizard (falls back to numbered
@@ -1154,6 +1190,8 @@ case "$sub" in
       cmd_start "$sub" "$@"
     else
       printf 'Unknown command: %s\n' "$sub" >&2
+      # suggest the closest known command (e.g. "upgarde" -> "upgrade")
+      suggest_command "$sub"
       usage
       exit 2
     fi
